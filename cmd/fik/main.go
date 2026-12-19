@@ -5,6 +5,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -19,6 +20,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -31,21 +34,27 @@ import (
 const (
 	version        = "1.0.0"
 	repoURL        = "https://github.com/Andijabir/Fik"
+	bgSessionName  = "fik-session"
 	maxBodyBytes   = 1024 * 1024
 	maxReadBytes   = 512 * 1024
 	maxShellOutput = 128 * 1024
+	maxSearchFiles = 2000
 )
 
 var (
-	uapiIdentRe   = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-	uapiKeyRe     = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
-	tunnelURLRe   = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
-	fikDirPath    string
-	binDirPath    string
+	uapiIdentRe       = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	uapiKeyRe         = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	tunnelURLRe       = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
+	procLineRe        = regexp.MustCompile(`^(\d+)\s+(\S+)\s+(\S+)\s+(.*)$`)
+	skipSearchDirs    = map[string]bool{"node_modules": true, ".git": true, ".hg": true, ".svn": true}
+	fikDirPath        string
+	binDirPath        string
 	stateFilePath     string
 	logFilePath       string
 	serverLogFilePath string
 	tunnelLogFilePath string
+	bgLogFilePath     string
+	bgStatusFilePath  string
 )
 
 type config struct {
@@ -56,28 +65,35 @@ type config struct {
 }
 
 type flags struct {
-	ReadOnly bool
-	NoShell  bool
-	NoTunnel bool
-	ShowKey  bool
-	Port     int
-	Home     string
-	Key      string
+	ReadOnly   bool
+	NoShell    bool
+	NoTunnel   bool
+	Keepalive  bool
+	Background bool
+	BgChild    bool
+	ShowKey    bool
+	Port       int
+	Home       string
+	Key        string
 }
 
 type stateFile struct {
-	Version   string `json:"version"`
-	Runtime   string `json:"runtime"`
-	ServerPID int    `json:"serverPid"`
-	TunnelPID int    `json:"tunnelPid"`
-	Port      int    `json:"port"`
-	Home      string `json:"home"`
-	Mode      string `json:"mode"`
-	TunnelURL string `json:"tunnelUrl"`
-	MCPURL    string `json:"mcpUrl"`
-	APIURL    string `json:"apiUrl"`
-	APIKey    string `json:"apiKey"`
-	StartedAt string `json:"startedAt"`
+	Version        string `json:"version"`
+	Runtime        string `json:"runtime"`
+	ServerPID      int    `json:"serverPid"`
+	TunnelPID      int    `json:"tunnelPid"`
+	WorkerPID      int    `json:"workerPid,omitempty"`
+	BackgroundMode string `json:"backgroundMode,omitempty"`
+	SessionName    string `json:"sessionName,omitempty"`
+	PublicHealth   string `json:"publicHealth,omitempty"`
+	Port           int    `json:"port"`
+	Home           string `json:"home"`
+	Mode           string `json:"mode"`
+	TunnelURL      string `json:"tunnelUrl"`
+	MCPURL         string `json:"mcpUrl"`
+	APIURL         string `json:"apiUrl"`
+	APIKey         string `json:"apiKey"`
+	StartedAt      string `json:"startedAt"`
 }
 
 func initPaths() {
@@ -88,6 +104,8 @@ func initPaths() {
 	logFilePath = filepath.Join(fikDirPath, "fik.log")
 	serverLogFilePath = filepath.Join(fikDirPath, "server.log")
 	tunnelLogFilePath = filepath.Join(fikDirPath, "tunnel.log")
+	bgLogFilePath = filepath.Join(fikDirPath, "bg.log")
+	bgStatusFilePath = filepath.Join(fikDirPath, "bg-status.json")
 }
 
 func ensureDirs() error {
@@ -149,15 +167,34 @@ func killPID(pid int) {
 	}
 }
 
+func stopBackgroundSession(st *stateFile) {
+	if st == nil || st.BackgroundMode == "" {
+		return
+	}
+	sess := st.SessionName
+	if sess == "" {
+		sess = bgSessionName
+	}
+	switch st.BackgroundMode {
+	case "tmux":
+		_ = exec.Command("tmux", "kill-session", "-t", sess).Start()
+	case "screen":
+		_ = exec.Command("screen", "-S", sess, "-X", "quit").Start()
+	}
+}
+
 func stopExistingSession() bool {
 	st := readState()
 	if st == nil {
 		return false
 	}
-	had := processAlive(st.TunnelPID) || processAlive(st.ServerPID)
+	had := processAlive(st.TunnelPID) || processAlive(st.ServerPID) || processAlive(st.WorkerPID)
+	killPID(st.WorkerPID)
 	killPID(st.TunnelPID)
 	killPID(st.ServerPID)
+	stopBackgroundSession(st)
 	_ = os.Remove(stateFilePath)
+	_ = os.Remove(bgStatusFilePath)
 	return had
 }
 
@@ -226,8 +263,16 @@ func toolDefinitions(cfg config) []map[string]any {
 	tools := []map[string]any{
 		{"name": "host_info", "description": "Return OS, hostname, runtime version, root directory, disk usage, and active permission mode.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}},
+		{"name": "log_tail", "description": "Read the last N lines (default 50, max 500) of a confined file or shortcut (fik, tunnel, server).",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "lines": map[string]any{"type": "number"}}, "additionalProperties": false}},
+		{"name": "proc_list", "description": "List running processes owned by the current host user (ps -u).",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}},
+		{"name": "cron_list", "description": "List crontab entries for the current host user (crontab -l).",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}},
 		{"name": "fs_list", "description": "List files and directories inside the confined host root.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "additionalProperties": false}},
+		{"name": "fs_search", "description": "Search filenames and optional text content inside the confined host root.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}, "path": map[string]any{"type": "string"}, "content": map[string]any{"type": "boolean"}, "maxResults": map[string]any{"type": "number"}}, "required": []string{"query"}, "additionalProperties": false}},
 		{"name": "fs_read", "description": "Read a UTF-8 file inside the confined host root (capped at 512 KB).",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}, "additionalProperties": false}},
 	}
@@ -235,6 +280,8 @@ func toolDefinitions(cfg config) []map[string]any {
 		tools = append(tools,
 			map[string]any{"name": "fs_write", "description": "Create or overwrite a UTF-8 file inside the confined host root.",
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, "required": []string{"path", "content"}, "additionalProperties": false}},
+			map[string]any{"name": "fs_patch", "description": "Apply an exact find-and-replace edit in a confined UTF-8 file.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "search": map[string]any{"type": "string"}, "replace": map[string]any{"type": "string"}, "replaceAll": map[string]any{"type": "boolean"}}, "required": []string{"path", "search", "replace"}, "additionalProperties": false}},
 			map[string]any{"name": "fs_delete", "description": "Delete a file or directory inside the confined host root.",
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "recursive": map[string]any{"type": "boolean"}}, "required": []string{"path"}, "additionalProperties": false}},
 			map[string]any{"name": "cpanel_uapi", "description": "Invoke cPanel UAPI directly (domains, SSL, databases, email, cron).",
@@ -353,6 +400,305 @@ func runFsWrite(cfg config, rel, content string) (map[string]any, error) {
 	}
 	outRel, _ := filepath.Rel(realRoot, target)
 	return map[string]any{"ok": true, "path": outRel, "bytesWritten": len(content)}, nil
+}
+
+func runFsSearch(cfg config, query, rel string, searchContent bool, maxResults int) (map[string]any, error) {
+	if strings.TrimSpace(query) == "" {
+		return nil, errors.New(`missing required "query" string`)
+	}
+	needle := strings.ToLower(query)
+	if maxResults <= 0 {
+		maxResults = 50
+	}
+	if maxResults > 200 {
+		maxResults = 200
+	}
+	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(target)
+	if err != nil || !info.IsDir() {
+		return nil, errors.New("search target path is not a directory")
+	}
+
+	matches := []map[string]any{}
+	scanned := 0
+	truncated := false
+	stack := []string{target}
+	for len(stack) > 0 && len(matches) < maxResults && scanned < maxSearchFiles {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		items, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, it := range items {
+			if len(matches) >= maxResults || scanned >= maxSearchFiles {
+				truncated = true
+				break
+			}
+			if it.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			full := filepath.Join(dir, it.Name())
+			if it.IsDir() {
+				if !skipSearchDirs[it.Name()] {
+					stack = append(stack, full)
+				}
+				continue
+			}
+			if !it.Type().IsRegular() {
+				continue
+			}
+			scanned++
+			nameHit := strings.Contains(strings.ToLower(it.Name()), needle)
+			hitLine := 0
+			hitSnippet := ""
+			if searchContent {
+				if fi, err := os.Stat(full); err == nil && fi.Size() <= maxReadBytes {
+					if data, err := os.ReadFile(full); err == nil {
+						prefix := data
+						if len(prefix) > 1024 {
+							prefix = prefix[:1024]
+						}
+						if !bytes.ContainsRune(prefix, 0) {
+							for i, line := range strings.Split(string(data), "\n") {
+								if strings.Contains(strings.ToLower(line), needle) {
+									hitLine = i + 1
+									hitSnippet = strings.TrimRight(line, "\r")
+									if len(hitSnippet) > 200 {
+										hitSnippet = hitSnippet[:200]
+									}
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			if nameHit || hitLine > 0 {
+				outRel, _ := filepath.Rel(realRoot, full)
+				matchType := "name"
+				if nameHit && hitLine > 0 {
+					matchType = "both"
+				} else if hitLine > 0 {
+					matchType = "content"
+				}
+				entry := map[string]any{"path": outRel, "matchType": matchType}
+				if hitLine > 0 {
+					entry["line"] = hitLine
+					entry["snippet"] = hitSnippet
+				}
+				matches = append(matches, entry)
+			}
+		}
+	}
+	if len(stack) > 0 && scanned >= maxSearchFiles {
+		truncated = true
+	}
+	outRel, _ := filepath.Rel(realRoot, target)
+	if outRel == "" {
+		outRel = "."
+	}
+	return map[string]any{
+		"query":         query,
+		"path":          outRel,
+		"contentSearch": searchContent,
+		"matches":       matches,
+		"scanned":       scanned,
+		"truncated":     truncated,
+	}, nil
+}
+
+func runFsPatch(cfg config, rel, search, replace string, replaceAll bool) (map[string]any, error) {
+	if cfg.ReadOnly {
+		return nil, errors.New("server is running in --read-only mode")
+	}
+	if strings.TrimSpace(rel) == "" {
+		return nil, errors.New(`missing required "path" string`)
+	}
+	if search == "" {
+		return nil, errors.New(`missing required non-empty "search" string`)
+	}
+	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("target path is not a regular file")
+	}
+	if info.Size() > maxBodyBytes {
+		return nil, errors.New("file exceeds 1 MB patch limit")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return nil, err
+	}
+	original := string(data)
+	count := strings.Count(original, search)
+	if count == 0 {
+		return nil, errors.New("search text was not found in target file")
+	}
+	if count > 1 && !replaceAll {
+		return nil, fmt.Errorf("search text matched %d times; provide more context or pass replaceAll: true", count)
+	}
+	updated := ""
+	replacements := 1
+	if replaceAll {
+		updated = strings.ReplaceAll(original, search, replace)
+		replacements = count
+	} else {
+		updated = strings.Replace(original, search, replace, 1)
+	}
+	if len(updated) > maxBodyBytes {
+		return nil, errors.New("patched file exceeds 1 MB size limit")
+	}
+	if err := os.WriteFile(target, []byte(updated), info.Mode().Perm()); err != nil {
+		return nil, err
+	}
+	outRel, _ := filepath.Rel(realRoot, target)
+	return map[string]any{"ok": true, "path": outRel, "replacements": replacements}, nil
+}
+
+func runLogTail(cfg config, source string, lines int) (map[string]any, error) {
+	if lines <= 0 {
+		lines = 50
+	}
+	if lines > 500 {
+		lines = 500
+	}
+	shortcuts := map[string]string{
+		"fik":    logFilePath,
+		"tunnel": tunnelLogFilePath,
+		"server": serverLogFilePath,
+	}
+	key := strings.TrimSpace(source)
+	if key == "" {
+		key = "tunnel"
+	}
+	target := ""
+	label := key
+	if p, ok := shortcuts[key]; ok {
+		target = p
+		if _, err := os.Stat(target); err != nil {
+			return map[string]any{"source": label, "lines": lines, "exists": false, "content": ""}, nil
+		}
+	} else {
+		realRoot, t, err := resolveConfinedPath(cfg.Home, key)
+		if err != nil {
+			return nil, err
+		}
+		target = t
+		label, _ = filepath.Rel(realRoot, target)
+		info, err := os.Stat(target)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("target path is not a regular file")
+		}
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	start := info.Size() - 256*1024
+	if start < 0 {
+		start = 0
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	all := strings.Split(string(raw), "\n")
+	if len(all) > 0 && all[len(all)-1] == "" {
+		all = all[:len(all)-1]
+	}
+	if len(all) > lines {
+		all = all[len(all)-lines:]
+	}
+	return map[string]any{"source": label, "lines": lines, "exists": true, "content": strings.Join(all, "\n")}, nil
+}
+
+func runProcList() map[string]any {
+	username := ""
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	}
+	args := []string{"-o", "pid=,pcpu=,pmem=,args="}
+	if username != "" {
+		args = []string{"-u", username, "-o", "pid=,pcpu=,pmem=,args="}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, "ps", args...).Output()
+	processes := []map[string]any{}
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if len(processes) >= 200 {
+			break
+		}
+		if m := procLineRe.FindStringSubmatch(line); m != nil {
+			pid, _ := strconv.Atoi(m[1])
+			cmd := m[4]
+			if len(cmd) > 300 {
+				cmd = cmd[:300]
+			}
+			processes = append(processes, map[string]any{"pid": pid, "cpu": m[2], "mem": m[3], "command": cmd})
+		} else {
+			if len(line) > 300 {
+				line = line[:300]
+			}
+			processes = append(processes, map[string]any{"pid": nil, "cpu": "", "mem": "", "command": line})
+		}
+	}
+	if username == "" {
+		username = "current"
+	}
+	return map[string]any{"user": username, "count": len(processes), "processes": processes}
+}
+
+func runCronList() (map[string]any, error) {
+	if _, err := exec.LookPath("crontab"); err != nil {
+		return map[string]any{"entries": []string{}, "note": "crontab command is not available on this host."}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "crontab", "-l")
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		if strings.Contains(strings.ToLower(stderr.String()), "no crontab") {
+			return map[string]any{"entries": []string{}, "note": "No crontab configured for this user."}, nil
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, errors.New(msg)
+	}
+	entries := []string{}
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		if strings.TrimSpace(line) != "" {
+			entries = append(entries, strings.TrimRight(line, "\r"))
+		}
+	}
+	return map[string]any{"entries": entries, "note": nil}, nil
 }
 
 func runFsDelete(cfg config, rel string, recursive bool) (map[string]any, error) {
@@ -480,12 +826,26 @@ func executeTool(cfg config, name string, args map[string]any) (any, error) {
 	switch name {
 	case "host_info":
 		return runHostInfo(cfg), nil
+	case "log_tail":
+		lines, _ := args["lines"].(float64)
+		return runLogTail(cfg, str("path"), int(lines))
+	case "proc_list":
+		return runProcList(), nil
+	case "cron_list":
+		return runCronList()
 	case "fs_list":
 		return runFsList(cfg, str("path"))
+	case "fs_search":
+		contentFlag, _ := args["content"].(bool)
+		maxRes, _ := args["maxResults"].(float64)
+		return runFsSearch(cfg, str("query"), str("path"), contentFlag, int(maxRes))
 	case "fs_read":
 		return runFsRead(cfg, str("path"))
 	case "fs_write":
 		return runFsWrite(cfg, str("path"), str("content"))
+	case "fs_patch":
+		all, _ := args["replaceAll"].(bool)
+		return runFsPatch(cfg, str("path"), str("search"), str("replace"), all)
 	case "fs_delete":
 		rec, _ := args["recursive"].(bool)
 		return runFsDelete(cfg, str("path"), rec)
@@ -591,7 +951,8 @@ func downloadBinary(url, dest string) error {
 	}
 
 	for _, args := range [][]string{
-		{"curl", "-fL", "--show-error", "--connect-timeout", "20", "--retry", "2", url, "-o", dest},
+		{"curl", "-4", "-fL", "--show-error", "--connect-timeout", "15", "--retry", "2", url, "-o", dest},
+		{"curl", "-fL", "--show-error", "--connect-timeout", "15", "--retry", "1", url, "-o", dest},
 		{"wget", "-q", "--timeout=20", "--tries=2", "-O", dest, url},
 	} {
 		if _, err := exec.LookPath(args[0]); err != nil {
@@ -775,6 +1136,193 @@ func startTunnel(cfBin string, port int) (string, int, error) {
 	return "", 0, fmt.Errorf("timed out waiting for Cloudflare tunnel URL; check ~/.fik/tunnel.log\n%s", tail)
 }
 
+type probeResult struct {
+	OK     bool
+	Status int
+	Err    string
+}
+
+func probeURLStatus(url string, timeoutSec int) probeResult {
+	lastErr := ""
+	if _, err := exec.LookPath("curl"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec+2)*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "4", "--max-time", strconv.Itoa(timeoutSec), url)
+		out, err := cmd.Output()
+		if code, convErr := strconv.Atoi(strings.TrimSpace(string(out))); convErr == nil && code > 0 {
+			return probeResult{OK: code == 200, Status: code}
+		}
+		if err != nil {
+			lastErr = err.Error()
+		}
+	}
+	client := &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		if lastErr == "" {
+			lastErr = err.Error()
+		}
+		return probeResult{OK: false, Status: 0, Err: lastErr}
+	}
+	_ = resp.Body.Close()
+	return probeResult{OK: resp.StatusCode == 200, Status: resp.StatusCode}
+}
+
+func probePublicHealth(tunnelURL string) probeResult {
+	last := probeResult{OK: false, Err: "no attempt"}
+	for i := 0; i < 6; i++ {
+		last = probeURLStatus(tunnelURL+"/health", 5)
+		if last.OK {
+			return last
+		}
+		if i < 5 {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	return last
+}
+
+type bgStatus struct {
+	Status string `json:"status"`
+	PID    int    `json:"pid,omitempty"`
+	Method string `json:"method,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func writeBgStatus(s bgStatus) {
+	_ = ensureDirs()
+	if data, err := json.Marshal(s); err == nil {
+		_ = os.WriteFile(bgStatusFilePath, data, 0o600)
+	}
+}
+
+func readBgStatus() *bgStatus {
+	data, err := os.ReadFile(bgStatusFilePath)
+	if err != nil {
+		return nil
+	}
+	var s bgStatus
+	if json.Unmarshal(data, &s) != nil {
+		return nil
+	}
+	return &s
+}
+
+func detectBackgroundMethod() string {
+	if _, err := exec.LookPath("tmux"); err == nil {
+		return "tmux"
+	}
+	if _, err := exec.LookPath("screen"); err == nil {
+		return "screen"
+	}
+	return "nohup"
+}
+
+func launchBackground(f flags) error {
+	if err := ensureDirs(); err != nil {
+		return err
+	}
+	if stopExistingSession() {
+		fmt.Println("[fik] Stopped previous session.")
+	}
+	method := detectBackgroundMethod()
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	childArgs := []string{exe, "start", "--bg-child", "--port", strconv.Itoa(f.Port), "--home", f.Home}
+	if f.ReadOnly {
+		childArgs = append(childArgs, "--read-only")
+	}
+	if f.NoShell {
+		childArgs = append(childArgs, "--no-shell")
+	}
+	if f.NoTunnel {
+		childArgs = append(childArgs, "--no-tunnel")
+	}
+	_ = os.WriteFile(bgLogFilePath, []byte{}, 0o600)
+	writeBgStatus(bgStatus{Status: "launching", Method: method})
+
+	shellWrap := `log="$1"; shift; exec "$@" >"$log" 2>&1`
+	switch method {
+	case "tmux":
+		_ = exec.Command("tmux", "kill-session", "-t", bgSessionName).Run()
+		args := append([]string{"new-session", "-d", "-s", bgSessionName, "--", "sh", "-c", shellWrap, "_", bgLogFilePath}, childArgs...)
+		cmd := exec.Command("tmux", args...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+	case "screen":
+		_ = exec.Command("screen", "-S", bgSessionName, "-X", "quit").Run()
+		args := append([]string{"-dmS", bgSessionName, "sh", "-c", shellWrap, "_", bgLogFilePath}, childArgs...)
+		cmd := exec.Command("screen", args...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+	default:
+		logF, err := os.OpenFile(bgLogFilePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		var cmd *exec.Cmd
+		if _, err := exec.LookPath("nohup"); err == nil {
+			cmd = exec.Command("nohup", childArgs...)
+		} else {
+			cmd = exec.Command(childArgs[0], childArgs[1:]...)
+		}
+		cmd.Stdout = logF
+		cmd.Stderr = logF
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		err = cmd.Start()
+		_ = logF.Close()
+		if err != nil {
+			return err
+		}
+	}
+
+	fmt.Printf("[fik] Starting in background via %s...\n", method)
+	deadline := time.Now().Add(240 * time.Second)
+	lastCount := 0
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(bgLogFilePath); err == nil {
+			lines := []string{}
+			for _, ln := range strings.Split(string(data), "\n") {
+				if strings.TrimSpace(ln) != "" {
+					lines = append(lines, ln)
+				}
+			}
+			for lastCount < len(lines) {
+				line := lines[lastCount]
+				lastCount++
+				if strings.HasPrefix(line, "[fik] ") && !strings.HasPrefix(line, "[fik] Error:") {
+					fmt.Println(line)
+				}
+			}
+		}
+		if st := readState(); st != nil && processAlive(st.ServerPID) {
+			st.BackgroundMode = method
+			if method != "nohup" {
+				st.SessionName = bgSessionName
+			}
+			_ = writeState(*st)
+			printBanner(*st)
+			return nil
+		}
+		if bg := readBgStatus(); bg != nil {
+			if bg.Status == "error" {
+				return errors.New(bg.Error)
+			}
+			if bg.PID > 0 && !processAlive(bg.PID) && readState() == nil {
+				return fmt.Errorf("background process exited early\n%s", readLogTail(bgLogFilePath, 8))
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for background session\n%s", readLogTail(bgLogFilePath, 8))
+}
+
 func printBanner(st stateFile) {
 	border := strings.Repeat("-", 68)
 	cfg := map[string]any{
@@ -795,12 +1343,20 @@ func printBanner(st stateFile) {
 	fmt.Printf("API URL:  %s\n", st.APIURL)
 	fmt.Printf("API Key:  %s\n", st.APIKey)
 	fmt.Printf("Header:   Authorization: Bearer %s\n", st.APIKey)
-	fmt.Printf("Mode:     %s  |  Root: %s\n\n", st.Mode, st.Home)
+	fmt.Printf("Mode:     %s  |  Root: %s\n", st.Mode, st.Home)
+	if st.BackgroundMode != "" {
+		sess := ""
+		if st.SessionName != "" {
+			sess = ": " + st.SessionName
+		}
+		fmt.Printf("Session:  background (%s%s)\n", st.BackgroundMode, sess)
+	}
+	fmt.Println()
 	fmt.Println("Agent Config (JSON):")
 	fmt.Println(string(cfgJSON))
 	fmt.Println(border)
 	fmt.Println("Link expired? Just run `start fik` again for a new key & tunnel.")
-	fmt.Println("Stop anytime with: fik stop   |   Check status with: fik status")
+	fmt.Println("Stop: fik stop   |   Status: fik status   |   Check: fik doctor")
 	fmt.Println()
 }
 
@@ -811,7 +1367,7 @@ func parseArgs(argv []string) (string, flags, error) {
 	for i := 1; i < len(argv); i++ {
 		tok := argv[i]
 		switch tok {
-		case "start", "stop", "status", "restart", "uninstall", "help", "serve", "version":
+		case "start", "stop", "status", "restart", "doctor", "uninstall", "help", "serve", "version":
 			cmd = tok
 		case "fik":
 		case "--read-only":
@@ -820,6 +1376,12 @@ func parseArgs(argv []string) (string, flags, error) {
 			f.NoShell = true
 		case "--no-tunnel":
 			f.NoTunnel = true
+		case "--keepalive":
+			f.Keepalive = true
+		case "--background", "--bg":
+			f.Background = true
+		case "--bg-child":
+			f.BgChild = true
 		case "--show-key":
 			f.ShowKey = true
 		case "--port":
@@ -899,8 +1461,19 @@ func runServe(f flags) error {
 			return
 		case r.URL.Path == "/api/v1/host/info" && r.Method == http.MethodGet:
 			out = runHostInfo(cfg)
+		case r.URL.Path == "/api/v1/logs/tail" && r.Method == http.MethodGet:
+			ln, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+			out, err = runLogTail(cfg, r.URL.Query().Get("path"), ln)
+		case r.URL.Path == "/api/v1/proc/list" && r.Method == http.MethodGet:
+			out = runProcList()
+		case r.URL.Path == "/api/v1/cron/list" && r.Method == http.MethodGet:
+			out, err = runCronList()
 		case r.URL.Path == "/api/v1/fs/list" && r.Method == http.MethodGet:
 			out, err = runFsList(cfg, r.URL.Query().Get("path"))
+		case r.URL.Path == "/api/v1/fs/search" && r.Method == http.MethodGet:
+			cv := strings.ToLower(r.URL.Query().Get("content"))
+			mr, _ := strconv.Atoi(r.URL.Query().Get("maxResults"))
+			out, err = runFsSearch(cfg, r.URL.Query().Get("query"), r.URL.Query().Get("path"), cv == "true" || cv == "1", mr)
 		case r.URL.Path == "/api/v1/fs/read" && r.Method == http.MethodGet:
 			out, err = runFsRead(cfg, r.URL.Query().Get("path"))
 		case r.URL.Path == "/api/v1/fs/write" && r.Method == http.MethodPost:
@@ -911,6 +1484,17 @@ func runServe(f flags) error {
 				p, _ := body["path"].(string)
 				c, _ := body["content"].(string)
 				out, err = runFsWrite(cfg, p, c)
+			}
+		case r.URL.Path == "/api/v1/fs/patch" && r.Method == http.MethodPost:
+			body, bErr := readJSONBody(r)
+			if bErr != nil {
+				err = bErr
+			} else {
+				p, _ := body["path"].(string)
+				s, _ := body["search"].(string)
+				rep, _ := body["replace"].(string)
+				all, _ := body["replaceAll"].(bool)
+				out, err = runFsPatch(cfg, p, s, rep, all)
 			}
 		case r.URL.Path == "/api/v1/fs/delete" && r.Method == http.MethodDelete:
 			body, bErr := readJSONBody(r)
@@ -966,10 +1550,15 @@ func runServe(f flags) error {
 }
 
 func runStart(f flags) error {
+	if f.Background && !f.BgChild {
+		return launchBackground(f)
+	}
 	if err := ensureDirs(); err != nil {
 		return err
 	}
-	if stopExistingSession() {
+	if f.BgChild {
+		writeBgStatus(bgStatus{Status: "starting", PID: os.Getpid()})
+	} else if stopExistingSession() {
 		fmt.Println("[fik] Stopped previous session.")
 	}
 	apiKey := randomAPIKey()
@@ -1042,6 +1631,7 @@ func runStart(f flags) error {
 
 	tunnelURL := fmt.Sprintf("http://127.0.0.1:%d", info.Port)
 	tunnelPID := 0
+	publicHealth := "local-only"
 	if !f.NoTunnel {
 		cfBin, err := resolveCloudflared()
 		if err != nil {
@@ -1054,29 +1644,205 @@ func runStart(f flags) error {
 			killPID(info.PID)
 			return err
 		}
+		check := probePublicHealth(tunnelURL)
+		if check.OK {
+			publicHealth = "ok"
+			fmt.Printf("[fik] Public health check: OK (HTTP %d)\n", check.Status)
+		} else {
+			publicHealth = "unreachable"
+			detail := check.Err
+			if check.Status > 0 {
+				detail = fmt.Sprintf("HTTP %d", check.Status)
+			}
+			fmt.Printf("[fik] Warning: Public health check failed for %s/health (%s). Tunnel may still be propagating or outbound HTTPS may be blocked. Run \"fik doctor\" to inspect.\n", tunnelURL, detail)
+		}
 	}
 
+	bgMethod := ""
+	sessName := ""
+	workerPID := 0
+	if f.BgChild {
+		workerPID = os.Getpid()
+		if prev := readBgStatus(); prev != nil && prev.Method != "" {
+			bgMethod = prev.Method
+			if bgMethod != "nohup" {
+				sessName = bgSessionName
+			}
+		}
+	}
 	st := stateFile{
-		Version:   version,
-		Runtime:   "go",
-		ServerPID: info.PID,
-		TunnelPID: tunnelPID,
-		Port:      info.Port,
-		Home:      f.Home,
-		Mode:      mode,
-		TunnelURL: tunnelURL,
-		MCPURL:    tunnelURL + "/mcp",
-		APIURL:    tunnelURL + "/api/v1",
-		APIKey:    apiKey,
-		StartedAt: time.Now().UTC().Format(time.RFC3339),
+		Version:        version,
+		Runtime:        "go",
+		ServerPID:      info.PID,
+		TunnelPID:      tunnelPID,
+		WorkerPID:      workerPID,
+		BackgroundMode: bgMethod,
+		SessionName:    sessName,
+		PublicHealth:   publicHealth,
+		Port:           info.Port,
+		Home:           f.Home,
+		Mode:           mode,
+		TunnelURL:      tunnelURL,
+		MCPURL:         tunnelURL + "/mcp",
+		APIURL:         tunnelURL + "/api/v1",
+		APIKey:         apiKey,
+		StartedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := writeState(st); err != nil {
 		killPID(tunnelPID)
 		killPID(info.PID)
 		return err
 	}
+	if f.BgChild {
+		writeBgStatus(bgStatus{Status: "running", PID: os.Getpid(), Method: bgMethod})
+		runKeepaliveLoop(info.Port, true)
+		return nil
+	}
 	printBanner(st)
+	if f.Keepalive {
+		runKeepaliveLoop(info.Port, false)
+	}
 	return nil
+}
+
+func runKeepaliveLoop(port int, silent bool) {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	client := &http.Client{Timeout: 5 * time.Second}
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	for {
+		select {
+		case <-sigCh:
+			return
+		case <-ticker.C:
+			if resp, err := client.Get(healthURL); err == nil {
+				_ = resp.Body.Close()
+			}
+			if !silent {
+				_, _ = os.Stdout.Write([]byte{0})
+			}
+		}
+	}
+}
+
+func runDoctor() {
+	fmt.Printf("fik doctor (v%s, go %s, %s/%s)\n\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	home, _ := os.UserHomeDir()
+	localBin := filepath.Join(home, ".local", "bin")
+	inPath := false
+	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
+		if p == localBin {
+			inPath = true
+			break
+		}
+	}
+	if inPath {
+		fmt.Println("[OK] ~/.local/bin in PATH: yes")
+	} else {
+		fmt.Println(`[WARN] ~/.local/bin in PATH: no (add export PATH="$HOME/.local/bin:$PATH")`)
+	}
+
+	testURL := "https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh"
+	if _, err := exec.LookPath("curl"); err == nil {
+		v4 := probeURLStatus(testURL, 8)
+		if v4.OK {
+			fmt.Printf("[OK] GitHub reachability (curl -4): HTTP %d\n", v4.Status)
+		} else {
+			fmt.Printf("[FAIL] GitHub reachability (curl -4): %s (HTTP %d)\n", v4.Err, v4.Status)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, _ := exec.CommandContext(ctx, "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "5", "--max-time", "8", testURL).Output()
+		cancel()
+		code := strings.TrimSpace(string(out))
+		if code == "200" {
+			fmt.Println("[OK] GitHub reachability (default curl): HTTP 200")
+		} else {
+			if code == "" {
+				code = "failed"
+			}
+			fmt.Printf("[WARN] GitHub reachability (default curl): HTTP %s\n", code)
+		}
+	} else {
+		fmt.Println("[WARN] curl not found")
+	}
+
+	cfFound := ""
+	for _, bin := range []string{"cloudflared", filepath.Join(binDirPath, "cloudflared"), filepath.Join(localBin, "cloudflared"), "/usr/local/bin/cloudflared"} {
+		if out, err := exec.Command(bin, "--version").CombinedOutput(); err == nil {
+			cfFound = fmt.Sprintf("%s (%s)", bin, strings.Split(strings.TrimSpace(string(out)), "\n")[0])
+			break
+		}
+	}
+	if cfFound != "" {
+		fmt.Printf("[OK] cloudflared: %s\n", cfFound)
+	} else {
+		fmt.Println("[WARN] cloudflared: not installed yet (downloads on start fik)")
+	}
+
+	bgTools := []string{}
+	for _, t := range []string{"tmux", "screen", "nohup"} {
+		if _, err := exec.LookPath(t); err == nil {
+			bgTools = append(bgTools, t)
+		}
+	}
+	if len(bgTools) > 0 {
+		fmt.Printf("[OK] Background tools: %s\n", strings.Join(bgTools, ", "))
+	} else {
+		fmt.Println("[WARN] Background tools: none")
+	}
+
+	if _, err := os.Stat("/usr/bin/uapi"); err == nil {
+		fmt.Println("[OK] cPanel uapi: available")
+	} else if _, err := exec.LookPath("uapi"); err == nil {
+		fmt.Println("[OK] cPanel uapi: available")
+	} else {
+		fmt.Println("[INFO] cPanel uapi: not found (non-cPanel host)")
+	}
+
+	st := readState()
+	if st == nil {
+		fmt.Println("[INFO] Active session: none")
+		return
+	}
+	srvLive := processAlive(st.ServerPID)
+	if srvLive {
+		fmt.Printf("[OK] Local server PID %d: running\n", st.ServerPID)
+	} else {
+		fmt.Printf("[FAIL] Local server PID %d: stopped\n", st.ServerPID)
+	}
+	if st.TunnelPID > 0 {
+		if processAlive(st.TunnelPID) {
+			fmt.Printf("[OK] Tunnel PID %d: running\n", st.TunnelPID)
+		} else {
+			fmt.Printf("[FAIL] Tunnel PID %d: stopped\n", st.TunnelPID)
+		}
+	}
+	if st.BackgroundMode != "" {
+		sess := ""
+		if st.SessionName != "" {
+			sess = " (" + st.SessionName + ")"
+		}
+		fmt.Printf("[INFO] Background mode: %s%s\n", st.BackgroundMode, sess)
+	}
+	if srvLive {
+		lc := probeURLStatus(fmt.Sprintf("http://127.0.0.1:%d/health", st.Port), 4)
+		if lc.OK {
+			fmt.Println("[OK] Local /health: HTTP 200")
+		} else {
+			fmt.Printf("[FAIL] Local /health: %s (HTTP %d)\n", lc.Err, lc.Status)
+		}
+	}
+	if strings.HasPrefix(st.TunnelURL, "https://") {
+		pc := probeURLStatus(st.TunnelURL+"/health", 6)
+		if pc.OK {
+			fmt.Println("[OK] Public /health: HTTP 200")
+		} else {
+			fmt.Printf("[FAIL] Public /health: %s (HTTP %d)\n", pc.Err, pc.Status)
+		}
+	}
 }
 
 func removeIfMatches(p, marker string) bool {
@@ -1123,7 +1889,7 @@ func main() {
 	case "version":
 		fmt.Printf("fik v%s (go)\n", version)
 	case "help":
-		fmt.Printf("fik v%s (go) - Instant MCP + REST API bridge for your web host\nRepo: %s\n\nUsage:\n  start fik [options]\n  fik stop | status [--show-key] | restart | uninstall | version\n", version, repoURL)
+		fmt.Printf("fik v%s (go) - Instant MCP + REST API bridge for your web host\nRepo: %s\n\nUsage:\n  start fik [options]\n  fik stop | status [--show-key] | restart | doctor | uninstall | version\n\nOptions:\n  --read-only | --no-shell | --port <N> | --home <DIR> | --no-tunnel | --keepalive | --background\n", version, repoURL)
 	case "serve":
 		err = runServe(f)
 	case "stop":
@@ -1134,6 +1900,8 @@ func main() {
 		}
 	case "uninstall":
 		runUninstall()
+	case "doctor":
+		runDoctor()
 	case "status":
 		st := readState()
 		if st == nil || !processAlive(st.ServerPID) {
@@ -1152,6 +1920,13 @@ func main() {
 		fmt.Printf("      MCP URL: %s\n", st.MCPURL)
 		fmt.Printf("      API URL: %s\n", st.APIURL)
 		fmt.Printf("      Tunnel:  %s\n", tStatus)
+		if st.BackgroundMode != "" {
+			sess := ""
+			if st.SessionName != "" {
+				sess = ": " + st.SessionName
+			}
+			fmt.Printf("      Session: background (%s%s)\n", st.BackgroundMode, sess)
+		}
 		fmt.Printf("      Started: %s\n", st.StartedAt)
 		if f.ShowKey {
 			fmt.Printf("      API Key: %s\n", st.APIKey)
@@ -1160,6 +1935,9 @@ func main() {
 		}
 	default:
 		err = runStart(f)
+		if err != nil && f.BgChild {
+			writeBgStatus(bgStatus{Status: "error", PID: os.Getpid(), Error: err.Error()})
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[fik] Error: %v\n", err)

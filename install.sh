@@ -17,10 +17,10 @@ download_file() {
   local dest="$2"
   local err=""
   if command -v curl >/dev/null 2>&1; then
-    if curl -fsSL --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+    if curl -4 -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
       return 0
     fi
-    if curl -4 -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+    if curl -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
       return 0
     fi
     err="curl failed for $url"
@@ -43,8 +43,8 @@ try_download_file() {
   local url="$1"
   local dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
     curl -4 -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
+    curl -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
     return 1
   elif command -v wget >/dev/null 2>&1; then
     wget -q --timeout=10 --tries=1 -O "$dest" "$url" </dev/null 2>/dev/null

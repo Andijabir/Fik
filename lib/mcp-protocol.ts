@@ -15,7 +15,7 @@ export interface JsonRpcResponse {
 }
 
 export function buildRpcPreset(
-  preset: 'initialize' | 'tools/list' | 'host_info' | 'fs_list' | 'cpanel_uapi'
+  preset: 'initialize' | 'tools/list' | 'host_info' | 'fs_list' | 'fs_search' | 'log_tail' | 'cpanel_uapi'
 ): JsonRpcRequest {
   switch (preset) {
     case 'initialize':
@@ -49,10 +49,24 @@ export function buildRpcPreset(
         method: 'tools/call',
         params: { name: 'fs_list', arguments: { path: 'public_html' } },
       };
-    case 'cpanel_uapi':
+    case 'fs_search':
       return {
         jsonrpc: '2.0',
         id: 5,
+        method: 'tools/call',
+        params: { name: 'fs_search', arguments: { query: 'index', path: 'public_html', content: true } },
+      };
+    case 'log_tail':
+      return {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: { name: 'log_tail', arguments: { path: 'tunnel', lines: 20 } },
+      };
+    case 'cpanel_uapi':
+      return {
+        jsonrpc: '2.0',
+        id: 7,
         method: 'tools/call',
         params: {
           name: 'cpanel_uapi',
@@ -174,6 +188,52 @@ export function handleDryRunRpc(raw: unknown, flags: FikFlags): JsonRpcResponse 
             { name: 'assets', type: 'dir', size: 4096 },
             { name: '.htaccess', type: 'file', size: 612 },
           ],
+        };
+        break;
+      case 'fs_search':
+        sampleOutput = {
+          query: String(args.query || 'index'),
+          path: String(args.path || 'public_html'),
+          contentSearch: Boolean(args.content),
+          matches: [
+            { path: 'public_html/index.html', matchType: 'both', line: 1, snippet: '<!doctype html><html><body><h1>Live on cPanel</h1></body></html>' },
+            { path: 'public_html/assets/app.js', matchType: 'content', line: 14, snippet: "const entry = 'index.html';" },
+          ],
+          truncated: false,
+        };
+        break;
+      case 'fs_patch':
+        sampleOutput = {
+          ok: true,
+          path: String(args.path || 'public_html/index.html'),
+          replacements: 1,
+        };
+        break;
+      case 'log_tail':
+        sampleOutput = {
+          source: String(args.path || 'tunnel'),
+          lines: Number(args.lines || 50),
+          content: [
+            'INF Registered tunnel connection connIndex=0 location=sin01 protocol=quic',
+            'INF Connection established to http://127.0.0.1:4318',
+          ].join('\n'),
+        };
+        break;
+      case 'proc_list':
+        sampleOutput = {
+          user: 'exampleuser',
+          processes: [
+            { pid: 1842, cpu: '0.0', mem: '0.4', command: 'node /home/exampleuser/.local/bin/fik serve --port 4318' },
+            { pid: 1859, cpu: '0.1', mem: '0.3', command: '/home/exampleuser/.fik/bin/cloudflared tunnel --url http://127.0.0.1:4318' },
+          ],
+        };
+        break;
+      case 'cron_list':
+        sampleOutput = {
+          entries: [
+            '0 * * * * /usr/local/bin/php /home/exampleuser/public_html/cron.php >/dev/null 2>&1',
+          ],
+          note: null,
         };
         break;
       case 'fs_read':

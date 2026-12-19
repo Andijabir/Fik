@@ -10,7 +10,9 @@ import {
   buildStartCommand,
   formatTerminalOutput,
   type AgentConfigBundle,
+  type AgentPreset,
   type FikFlags,
+  type FikRuntime,
 } from '@/lib/fik-spec';
 import { CopyButton } from './copy-button';
 
@@ -31,20 +33,35 @@ export function QuickstartSection({
 }: QuickstartSectionProps) {
   const [tab, setTab] = useState<PreviewTab>('terminal');
   const [installTab, setInstallTab] = useState<'one-line' | 'manual' | 'uninstall'>('one-line');
+  const [runtime, setRuntime] = useState<FikRuntime>('auto');
+  const [agentPreset, setAgentPreset] = useState<AgentPreset>('generic');
 
   const startCmd = buildStartCommand(flags);
-  const oneLineInstall = `curl -fsSL --connect-timeout 10 --max-time 60 ${FIK_RAW_BASE}/install.sh | bash`;
-  const manualInstall = [
-    `mkdir -p ~/.local/bin`,
-    `curl -fsSL ${FIK_RAW_BASE}/fik.mjs -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik`,
-    `curl -fsSL ${FIK_RAW_BASE}/start -o ~/.local/bin/start && chmod +x ~/.local/bin/start`,
-    `curl -fsSL ${FIK_RAW_BASE}/uninstall -o ~/.local/bin/uninstall && chmod +x ~/.local/bin/uninstall`,
-    `export PATH="$HOME/.local/bin:$PATH"`,
-  ].join('\n');
+  const envPrefix = runtime === 'auto' ? '' : `FIK_RUNTIME=${runtime} `;
+  const curlBase = 'curl -4 -fSL --show-error --connect-timeout 10 --max-time 60';
+  const oneLineInstall = `${curlBase} ${FIK_RAW_BASE}/install.sh | ${envPrefix}bash`;
+  const manualScript = runtime === 'python' ? 'fik.py' : runtime === 'ruby' ? 'fik.rb' : 'fik.mjs';
+  const manualInstall =
+    runtime === 'go'
+      ? [
+          `# Download the prebuilt Go binary for your platform (replace linux-amd64 if needed):`,
+          `mkdir -p ~/.local/bin`,
+          `${curlBase} https://github.com/Andijabir/Fik/releases/latest/download/fik-linux-amd64 -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik`,
+          `${curlBase} ${FIK_RAW_BASE}/start -o ~/.local/bin/start && chmod +x ~/.local/bin/start`,
+          `${curlBase} ${FIK_RAW_BASE}/uninstall -o ~/.local/bin/uninstall && chmod +x ~/.local/bin/uninstall`,
+          `export PATH="$HOME/.local/bin:$PATH"`,
+        ].join('\n')
+      : [
+          `mkdir -p ~/.local/bin`,
+          `${curlBase} ${FIK_RAW_BASE}/${manualScript} -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik`,
+          `${curlBase} ${FIK_RAW_BASE}/start -o ~/.local/bin/start && chmod +x ~/.local/bin/start`,
+          `${curlBase} ${FIK_RAW_BASE}/uninstall -o ~/.local/bin/uninstall && chmod +x ~/.local/bin/uninstall`,
+          `export PATH="$HOME/.local/bin:$PATH"`,
+        ].join('\n');
   const uninstallText = [
     `uninstall fik`,
     `# or one-line uninstall:`,
-    `curl -fsSL ${FIK_RAW_BASE}/uninstall.sh | bash`,
+    `${curlBase} ${FIK_RAW_BASE}/uninstall.sh | bash`,
   ].join('\n');
 
   const activeInstallText =
@@ -56,15 +73,15 @@ export function QuickstartSection({
 
   const activePreviewText =
     tab === 'terminal'
-      ? formatTerminalOutput(bundle)
+      ? formatTerminalOutput(bundle, agentPreset)
       : tab === 'prompt'
-        ? buildAgentPrompt(bundle)
+        ? buildAgentPrompt(bundle, agentPreset)
         : tab === 'json'
-          ? JSON.stringify(buildMcpJson(bundle), null, 2)
+          ? JSON.stringify(buildMcpJson(bundle, agentPreset), null, 2)
           : buildCurlExample(bundle);
 
   const copyPayload =
-    tab === 'terminal' ? buildAgentPrompt(bundle) : activePreviewText;
+    tab === 'terminal' ? buildAgentPrompt(bundle, agentPreset) : activePreviewText;
   const copyLabel =
     tab === 'terminal' || tab === 'prompt' ? 'Copy for Agent' : 'Copy Output';
 
@@ -142,12 +159,41 @@ export function QuickstartSection({
                   </button>
                 </div>
               </div>
+              {installTab !== 'uninstall' && (
+                <div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Runtime">
+                  <span className="text-[11px] font-medium text-slate-500 mr-1">Runtime:</span>
+                  {(
+                    [
+                      ['auto', 'Auto'],
+                      ['node', 'Node.js'],
+                      ['python', 'Python'],
+                      ['ruby', 'Ruby'],
+                      ['go', 'Go'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      role="radio"
+                      aria-checked={runtime === key}
+                      onClick={() => setRuntime(key)}
+                      className={`rounded border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        runtime === key
+                          ? 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="flex items-start justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950 p-3">
                 <pre className="min-w-0 flex-1 overflow-x-auto pb-1 font-mono text-[11.5px] leading-relaxed text-slate-100">
                   <code>{activeInstallText}</code>
                 </pre>
                 <CopyButton
-                  text={installTab === 'uninstall' ? `curl -fsSL ${FIK_RAW_BASE}/uninstall.sh | bash` : activeInstallText}
+                  text={installTab === 'uninstall' ? `${curlBase} ${FIK_RAW_BASE}/uninstall.sh | bash` : activeInstallText}
                   variant="dark"
                   ariaLabel={installTab === 'uninstall' ? 'Copy uninstall command' : 'Copy install command'}
                 />
@@ -155,7 +201,7 @@ export function QuickstartSection({
               <p className="text-xs text-slate-500">
                 {installTab === 'uninstall'
                   ? 'Stops any running tunnel and removes ~/.fik and fik shims'
-                  : 'Auto-selects Go binary, Node.js 18+, Python 3.8+, or Ruby 2.7+ · No sudo needed'}
+                  : 'Uses IPv4 (curl -4) first for cPanel hosts · Auto-selects Go, Node 18+, Python 3.8+, or Ruby 2.7+'}
               </p>
             </div>
 
@@ -185,7 +231,7 @@ export function QuickstartSection({
                 <span className="text-xs font-semibold text-slate-800">Optional flags</span>
                 <span className="text-xs text-slate-500">Updates command and preview</span>
               </div>
-              <div className="flex flex-wrap gap-x-5 gap-y-2">
+              <div className="grid grid-cols-2 gap-x-4 gap-y-2">
                 <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
@@ -212,6 +258,37 @@ export function QuickstartSection({
                     className="h-4 w-4 rounded border-slate-300 accent-slate-900 disabled:opacity-50"
                   />
                   <span className="font-mono">--no-shell</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(flags.keepalive) && !flags.background}
+                    disabled={Boolean(flags.background)}
+                    onChange={(e) =>
+                      onFlagsChange({
+                        ...flags,
+                        keepalive: e.target.checked,
+                        background: e.target.checked ? false : flags.background,
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 accent-slate-900 disabled:opacity-50"
+                  />
+                  <span className="font-mono">--keepalive</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(flags.background)}
+                    onChange={(e) =>
+                      onFlagsChange({
+                        ...flags,
+                        background: e.target.checked,
+                        keepalive: e.target.checked ? false : flags.keepalive,
+                      })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                  />
+                  <span className="font-mono">--background</span>
                 </label>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -296,6 +373,36 @@ export function QuickstartSection({
               </button>
               <CopyButton text={copyPayload} label={copyLabel} variant="inverted" />
             </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/50 px-4 py-2">
+            <div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Agent preset">
+              <span className="text-[11px] text-slate-400 mr-1">Agent preset:</span>
+              {(
+                [
+                  ['generic', 'Generic'],
+                  ['claude', 'Claude'],
+                  ['cursor', 'Cursor'],
+                  ['openbot', 'OpenBot'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="radio"
+                  aria-checked={agentPreset === key}
+                  onClick={() => setAgentPreset(key)}
+                  className={`rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    agentPreset === key
+                      ? 'bg-slate-100 text-slate-900'
+                      : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="font-mono text-[11px] text-slate-500">fik doctor</span>
           </div>
 
           <div className="flex-1 overflow-auto p-4 sm:p-5">

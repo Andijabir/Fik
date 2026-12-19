@@ -23,13 +23,49 @@ export const FIK_VERSION = '1.0.0';
 export const FIK_REPO_URL = 'https://github.com/Andijabir/Fik';
 export const FIK_RAW_BASE = 'https://raw.githubusercontent.com/Andijabir/Fik/main';
 
+export type FikRuntime = 'auto' | 'node' | 'python' | 'ruby' | 'go';
+export type AgentPreset = 'generic' | 'claude' | 'cursor' | 'openbot';
+
 export const FIK_TOOLS: FikToolSpec[] = [
   {
     name: 'host_info',
     category: 'host',
-    description: 'Return OS, hostname, Node version, home directory, disk usage, and active permission mode.',
+    description: 'Return OS, hostname, runtime version, home directory, disk usage, and active permission mode.',
     restMethod: 'GET',
     restPath: '/api/v1/host/info',
+    readOnly: true,
+    params: [],
+    exampleArgs: {},
+  },
+  {
+    name: 'log_tail',
+    category: 'host',
+    description: 'Read the last N lines (default 50, max 500) of a confined file or shortcut (fik, tunnel, server).',
+    restMethod: 'GET',
+    restPath: '/api/v1/logs/tail',
+    readOnly: true,
+    params: [
+      { name: 'path', type: 'string', required: false, description: 'Shortcut ("fik", "tunnel", "server") or relative file path' },
+      { name: 'lines', type: 'number', required: false, description: 'Number of trailing lines (default 50, max 500)' },
+    ],
+    exampleArgs: { path: 'tunnel', lines: 50 },
+  },
+  {
+    name: 'proc_list',
+    category: 'host',
+    description: 'List running processes owned by the current host user (ps -u).',
+    restMethod: 'GET',
+    restPath: '/api/v1/proc/list',
+    readOnly: true,
+    params: [],
+    exampleArgs: {},
+  },
+  {
+    name: 'cron_list',
+    category: 'host',
+    description: 'List crontab entries for the current host user (crontab -l).',
+    restMethod: 'GET',
+    restPath: '/api/v1/cron/list',
     readOnly: true,
     params: [],
     exampleArgs: {},
@@ -45,6 +81,21 @@ export const FIK_TOOLS: FikToolSpec[] = [
       { name: 'path', type: 'string', required: false, description: 'Relative path from host root. Defaults to "."' },
     ],
     exampleArgs: { path: 'public_html' },
+  },
+  {
+    name: 'fs_search',
+    category: 'files',
+    description: 'Search filenames and optional text content inside the confined host root (skips node_modules and .git).',
+    restMethod: 'GET',
+    restPath: '/api/v1/fs/search',
+    readOnly: true,
+    params: [
+      { name: 'query', type: 'string', required: true, description: 'Substring to match against file names or contents' },
+      { name: 'path', type: 'string', required: false, description: 'Relative directory to search. Defaults to "."' },
+      { name: 'content', type: 'boolean', required: false, description: 'Also search inside text files (default false)' },
+      { name: 'maxResults', type: 'number', required: false, description: 'Max matches to return (default 50, max 200)' },
+    ],
+    exampleArgs: { query: 'index', path: 'public_html', content: true },
   },
   {
     name: 'fs_read',
@@ -70,6 +121,21 @@ export const FIK_TOOLS: FikToolSpec[] = [
       { name: 'content', type: 'string', required: true, description: 'UTF-8 file content to write' },
     ],
     exampleArgs: { path: 'public_html/hello.txt', content: 'Deployed via fik MCP' },
+  },
+  {
+    name: 'fs_patch',
+    category: 'files',
+    description: 'Apply an exact find-and-replace edit in a confined UTF-8 file. Fails if target text is missing or non-unique.',
+    restMethod: 'POST',
+    restPath: '/api/v1/fs/patch',
+    readOnly: false,
+    params: [
+      { name: 'path', type: 'string', required: true, description: 'Relative file path from host root' },
+      { name: 'search', type: 'string', required: true, description: 'Exact text to find' },
+      { name: 'replace', type: 'string', required: true, description: 'Replacement text' },
+      { name: 'replaceAll', type: 'boolean', required: false, description: 'Replace every match instead of requiring a unique match' },
+    ],
+    exampleArgs: { path: 'public_html/index.html', search: '<h1>Old</h1>', replace: '<h1>New</h1>' },
   },
   {
     name: 'fs_delete',
@@ -118,6 +184,8 @@ export const FIK_TOOLS: FikToolSpec[] = [
 export interface FikFlags {
   readOnly: boolean;
   noShell: boolean;
+  keepalive?: boolean;
+  background?: boolean;
   port: string;
   home: string;
 }
@@ -136,6 +204,8 @@ export function buildStartCommand(flags: FikFlags): string {
   const parts = ['start fik'];
   if (flags.readOnly) parts.push('--read-only');
   if (flags.noShell && !flags.readOnly) parts.push('--no-shell');
+  if (flags.background) parts.push('--background');
+  else if (flags.keepalive) parts.push('--keepalive');
   const trimmedPort = flags.port.trim();
   if (trimmedPort && /^\d{2,5}$/.test(trimmedPort)) {
     parts.push(`--port ${trimmedPort}`);
@@ -147,12 +217,54 @@ export function buildStartCommand(flags: FikFlags): string {
   return parts.join(' ');
 }
 
-export function buildAgentPrompt(bundle: AgentConfigBundle): string {
+export function buildAgentPrompt(bundle: AgentConfigBundle, preset: AgentPreset = 'generic'): string {
   const accessMode = bundle.flags.readOnly
-    ? 'read-only (files & host info only)'
+    ? 'read-only (host info, logs, processes, cron, file read/search)'
     : bundle.flags.noShell
-      ? 'files + cPanel UAPI (shell disabled)'
-      : 'full host control (files, cPanel UAPI, shell)';
+      ? 'files + cPanel UAPI + host tools (shell disabled)'
+      : 'full host control (files, cPanel UAPI, host tools, shell)';
+
+  const presetLabel: Record<AgentPreset, string> = {
+    generic: 'Configuration JSON (generic MCP):',
+    claude: 'Claude Desktop / Claude Code setup:',
+    cursor: 'Cursor MCP config (.cursor/mcp.json):',
+    openbot: 'OpenBot MCP setup:',
+  };
+
+  if (preset === 'claude') {
+    return [
+      'Connect this temporary fik MCP server in Claude Code or Claude Desktop:',
+      '',
+      `# Claude Code one-line command:`,
+      `claude mcp add --transport http fik-host ${bundle.mcpUrl} --header "Authorization: Bearer ${bundle.apiKey}"`,
+      '',
+      presetLabel.claude,
+      JSON.stringify(buildMcpJson(bundle, 'claude'), null, 2),
+      '',
+      `Access Mode: ${accessMode}`,
+      `REST API Base URL: ${bundle.apiUrl}`,
+      'When this temporary tunnel expires, I will run `start fik` again and send the new URL and key.',
+    ].join('\n');
+  }
+
+  if (preset === 'openbot') {
+    return [
+      'Add this MCP server using OpenBot MCP setup:',
+      '',
+      `Name:       fik-host`,
+      `Transport:  Streamable HTTP`,
+      `MCP URL:    ${bundle.mcpUrl}`,
+      `API URL:    ${bundle.apiUrl}`,
+      `Auth Key:   ${bundle.apiKey}`,
+      `Header:     Authorization: Bearer ${bundle.apiKey}`,
+      `Access:     ${accessMode}`,
+      '',
+      'If OpenBot asks for JSON:',
+      JSON.stringify(buildMcpJson(bundle, 'openbot'), null, 2),
+      '',
+      'If you see HTTP 530, the tunnel expired or stopped — I will run `fik doctor` or `start fik` again.',
+    ].join('\n');
+  }
 
   return [
     'Install this temporary MCP server so you can manage my web host:',
@@ -162,14 +274,26 @@ export function buildAgentPrompt(bundle: AgentConfigBundle): string {
     `Authorization Header:           Bearer ${bundle.apiKey}`,
     `Access Mode:                    ${accessMode}`,
     '',
-    'Configuration JSON (Claude Desktop / Cursor / Windsurf / generic MCP):',
-    JSON.stringify(buildMcpJson(bundle), null, 2),
+    presetLabel[preset],
+    JSON.stringify(buildMcpJson(bundle, preset), null, 2),
     '',
     'When this temporary Cloudflare tunnel expires, I will run `start fik` again on my host and send you the new URL and API key.',
   ].join('\n');
 }
 
-export function buildMcpJson(bundle: AgentConfigBundle) {
+export function buildMcpJson(bundle: AgentConfigBundle, preset: AgentPreset = 'generic') {
+  if (preset === 'cursor') {
+    return {
+      mcpServers: {
+        'fik-host': {
+          url: bundle.mcpUrl,
+          headers: {
+            Authorization: `Bearer ${bundle.apiKey}`,
+          },
+        },
+      },
+    };
+  }
   return {
     mcpServers: {
       'fik-host': {
@@ -255,7 +379,7 @@ export function validateTryCloudflareUrl(rawUrl: string): { ok: true; url: URL }
   return { ok: true, url: parsed };
 }
 
-export function formatTerminalOutput(bundle: AgentConfigBundle): string {
+export function formatTerminalOutput(bundle: AgentConfigBundle, preset: AgentPreset = 'generic'): string {
   const modeLabel = bundle.flags.readOnly
     ? 'read-only'
     : bundle.flags.noShell
@@ -264,6 +388,12 @@ export function formatTerminalOutput(bundle: AgentConfigBundle): string {
   const localPort = bundle.flags.port.trim() || '4318';
   const homeDir = bundle.flags.home.trim() || '/home/exampleuser';
   const border = '--------------------------------------------------------------------';
+  const extraLines: string[] = [];
+  if (bundle.flags.background) {
+    extraLines.push('[fik] Background mode: detached via tmux (session: fik-session)');
+  } else if (bundle.flags.keepalive) {
+    extraLines.push('[fik] Keepalive enabled: silent 60s ping (Ctrl+C exits foreground wait)');
+  }
 
   return [
     `$ ${bundle.command}`,
@@ -271,6 +401,8 @@ export function formatTerminalOutput(bundle: AgentConfigBundle): string {
     `[fik] Starting local API + MCP server on http://127.0.0.1:${localPort}`,
     `[fik] Mode: ${modeLabel}  |  Root: ${homeDir}`,
     '[fik] Opening temporary Cloudflare quick tunnel...',
+    '[fik] Public health check: OK (HTTP 200)',
+    ...extraLines,
     '',
     border,
     'fik is live. Paste this into your AI agent to install the MCP:',
@@ -281,10 +413,10 @@ export function formatTerminalOutput(bundle: AgentConfigBundle): string {
     `Header:   Authorization: Bearer ${bundle.apiKey}`,
     '',
     'Agent Config (JSON):',
-    JSON.stringify(buildMcpJson(bundle), null, 2),
+    JSON.stringify(buildMcpJson(bundle, preset), null, 2),
     border,
     'Link expired? Just run `start fik` again for a new key & tunnel.',
-    'Stop anytime with: fik stop   |   Check status with: fik status',
+    'Stop: fik stop   |   Status: fik status   |   Check: fik doctor',
   ].join('\n');
 }
 

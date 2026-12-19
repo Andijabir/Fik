@@ -6,7 +6,7 @@ import type { FikFlags } from '@/lib/fik-spec';
 import { buildRpcPreset, handleDryRunRpc } from '@/lib/mcp-protocol';
 
 type TesterMode = 'dry-run' | 'live';
-type PresetKey = 'initialize' | 'tools/list' | 'host_info' | 'fs_list' | 'cpanel_uapi';
+type PresetKey = 'initialize' | 'tools/list' | 'host_info' | 'fs_list' | 'fs_search' | 'log_tail' | 'cpanel_uapi';
 
 interface TesterSectionProps {
   flags: FikFlags;
@@ -177,6 +177,8 @@ export function TesterSection({ flags }: TesterSectionProps) {
                   ['tools/list', 'tools/list'],
                   ['host_info', 'host_info'],
                   ['fs_list', 'fs_list'],
+                  ['fs_search', 'fs_search'],
+                  ['log_tail', 'log_tail'],
                   ['cpanel_uapi', 'cpanel_uapi'],
                 ] as const
               ).map(([key, label]) => (

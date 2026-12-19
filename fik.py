@@ -36,9 +36,14 @@ STATE_FILE = FIK_DIR / "state.json"
 LOG_FILE = FIK_DIR / "fik.log"
 SERVER_LOG_FILE = FIK_DIR / "server.log"
 TUNNEL_LOG_FILE = FIK_DIR / "tunnel.log"
+BG_LOG_FILE = FIK_DIR / "bg.log"
+BG_STATUS_FILE = FIK_DIR / "bg-status.json"
+BG_SESSION_NAME = "fik-session"
 MAX_BODY_BYTES = 1024 * 1024
 MAX_READ_BYTES = 512 * 1024
 MAX_SHELL_OUTPUT = 128 * 1024
+MAX_SEARCH_FILES = 2000
+SKIP_SEARCH_DIRS = {"node_modules", ".git", ".hg", ".svn"}
 
 
 def ensure_dirs() -> None:
@@ -94,17 +99,41 @@ def kill_pid(pid: Any) -> None:
             pass
 
 
+def stop_background_session(state: dict[str, Any]) -> None:
+    mode = state.get("backgroundMode")
+    if not mode:
+        return
+    session = str(state.get("sessionName") or BG_SESSION_NAME)
+    if mode == "tmux":
+        try:
+            subprocess.Popen(["tmux", "kill-session", "-t", session], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+    elif mode == "screen":
+        try:
+            subprocess.Popen(["screen", "-S", session, "-X", "quit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+
 def stop_existing_session() -> bool:
     state = read_state()
     if not state:
         return False
-    had_live = is_process_alive(state.get("tunnelPid")) or is_process_alive(state.get("serverPid"))
+    had_live = (
+        is_process_alive(state.get("tunnelPid"))
+        or is_process_alive(state.get("serverPid"))
+        or is_process_alive(state.get("workerPid"))
+    )
+    kill_pid(state.get("workerPid"))
     kill_pid(state.get("tunnelPid"))
     kill_pid(state.get("serverPid"))
-    try:
-        STATE_FILE.unlink()
-    except OSError:
-        pass
+    stop_background_session(state)
+    for f in (STATE_FILE, BG_STATUS_FILE):
+        try:
+            f.unlink()
+        except OSError:
+            pass
     return had_live
 
 
@@ -156,11 +185,48 @@ def get_tool_definitions(config: dict[str, Any]) -> list[dict[str, Any]]:
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
+            "name": "log_tail",
+            "description": "Read the last N lines (default 50, max 500) of a confined file or shortcut (fik, tunnel, server).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": 'Shortcut ("fik", "tunnel", "server") or relative file path'},
+                    "lines": {"type": "number", "description": "Number of trailing lines (default 50, max 500)"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "proc_list",
+            "description": "List running processes owned by the current host user (ps -u).",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "name": "cron_list",
+            "description": "List crontab entries for the current host user (crontab -l).",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
             "name": "fs_list",
             "description": "List files and directories inside the confined host root.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": 'Relative path from host root (defaults to ".")'}},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "fs_search",
+            "description": "Search filenames and optional text content inside the confined host root.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Substring to match against names or file contents"},
+                    "path": {"type": "string", "description": 'Relative directory to search (defaults to ".")'},
+                    "content": {"type": "boolean", "description": "Also search inside text files (default false)"},
+                    "maxResults": {"type": "number", "description": "Max matches to return (default 50, max 200)"},
+                },
+                "required": ["query"],
                 "additionalProperties": False,
             },
         },
@@ -187,6 +253,21 @@ def get_tool_definitions(config: dict[str, Any]) -> list[dict[str, Any]]:
                         "content": {"type": "string", "description": "UTF-8 content to write"},
                     },
                     "required": ["path", "content"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "fs_patch",
+                "description": "Apply an exact find-and-replace edit in a confined UTF-8 file.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative file path from host root"},
+                        "search": {"type": "string", "description": "Exact text to find"},
+                        "replace": {"type": "string", "description": "Replacement text"},
+                        "replaceAll": {"type": "boolean", "description": "Replace every match instead of requiring a unique match"},
+                    },
+                    "required": ["path", "search", "replace"],
                     "additionalProperties": False,
                 },
             },
@@ -316,6 +397,182 @@ def run_fs_write(config: dict[str, Any], rel_path: Any, content: Any) -> dict[st
     }
 
 
+def run_fs_search(config: dict[str, Any], query: Any, rel_path: str = ".", search_content: bool = False, max_results: Any = 50) -> dict[str, Any]:
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError('Missing required "query" string.')
+    needle = query.lower()
+    try:
+        limit = min(max(int(max_results), 1), 200)
+    except (TypeError, ValueError):
+        limit = 50
+    real_root, target = resolve_confined_path(config["home"], rel_path or ".")
+    if not target.is_dir():
+        raise ValueError("Search target path is not a directory.")
+
+    matches: list[dict[str, Any]] = []
+    scanned = 0
+    truncated = False
+    stack = [target]
+    while stack and len(matches) < limit and scanned < MAX_SEARCH_FILES:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if len(matches) >= limit or scanned >= MAX_SEARCH_FILES:
+                truncated = True
+                break
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.name not in SKIP_SEARCH_DIRS:
+                    stack.append(entry)
+                continue
+            if not entry.is_file():
+                continue
+            scanned += 1
+            rel = os.path.relpath(str(entry), str(real_root))
+            name_hit = needle in entry.name.lower()
+            content_hit: dict[str, Any] | None = None
+            if search_content:
+                try:
+                    if entry.stat().st_size <= MAX_READ_BYTES:
+                        raw = entry.read_bytes()
+                        if b"\x00" not in raw[:1024]:
+                            lines = raw.decode("utf-8", errors="replace").splitlines()
+                            for idx, line in enumerate(lines, start=1):
+                                if needle in line.lower():
+                                    content_hit = {"line": idx, "snippet": line[:200]}
+                                    break
+                except OSError:
+                    pass
+            if name_hit or content_hit:
+                item: dict[str, Any] = {
+                    "path": rel,
+                    "matchType": "both" if (name_hit and content_hit) else ("name" if name_hit else "content"),
+                }
+                if content_hit:
+                    item.update(content_hit)
+                matches.append(item)
+    if stack and scanned >= MAX_SEARCH_FILES:
+        truncated = True
+    return {
+        "query": query,
+        "path": os.path.relpath(str(target), str(real_root)) or ".",
+        "contentSearch": bool(search_content),
+        "matches": matches,
+        "scanned": scanned,
+        "truncated": truncated,
+    }
+
+
+def run_fs_patch(config: dict[str, Any], rel_path: Any, search: Any, replace: Any, replace_all: bool = False) -> dict[str, Any]:
+    if config["readOnly"]:
+        raise ValueError("Server is running in --read-only mode.")
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError('Missing required "path" string.')
+    if not isinstance(search, str) or not search:
+        raise ValueError('Missing required non-empty "search" string.')
+    if not isinstance(replace, str):
+        raise ValueError('Missing required "replace" string.')
+    real_root, target = resolve_confined_path(config["home"], rel_path)
+    if not target.is_file():
+        raise ValueError("Target path is not a regular file.")
+    if target.stat().st_size > MAX_BODY_BYTES:
+        raise ValueError("File exceeds 1 MB patch limit.")
+    original = target.read_text(encoding="utf-8")
+    count = original.count(search)
+    if count == 0:
+        raise ValueError("Search text was not found in target file.")
+    if count > 1 and not replace_all:
+        raise ValueError(f"Search text matched {count} times. Provide more context or pass replaceAll: true.")
+    updated = original.replace(search, replace) if replace_all else original.replace(search, replace, 1)
+    encoded = updated.encode("utf-8")
+    if len(encoded) > MAX_BODY_BYTES:
+        raise ValueError("Patched file exceeds 1 MB size limit.")
+    target.write_bytes(encoded)
+    return {
+        "ok": True,
+        "path": os.path.relpath(str(target), str(real_root)),
+        "replacements": count if replace_all else 1,
+    }
+
+
+def run_log_tail(config: dict[str, Any], source_path: Any = "tunnel", lines: Any = 50) -> dict[str, Any]:
+    try:
+        count = min(max(int(lines), 1), 500)
+    except (TypeError, ValueError):
+        count = 50
+    shortcuts = {
+        "fik": LOG_FILE,
+        "tunnel": TUNNEL_LOG_FILE,
+        "server": SERVER_LOG_FILE,
+    }
+    key = source_path.strip() if isinstance(source_path, str) and source_path.strip() else "tunnel"
+    if key in shortcuts:
+        target = shortcuts[key]
+        label = key
+        if not target.exists():
+            return {"source": label, "lines": count, "exists": False, "content": ""}
+    else:
+        real_root, target = resolve_confined_path(config["home"], key)
+        label = os.path.relpath(str(target), str(real_root))
+        if not target.is_file():
+            raise ValueError("Target path is not a regular file.")
+    size = target.stat().st_size
+    start = max(0, size - 256 * 1024)
+    with open(target, "rb") as fh:
+        fh.seek(start)
+        chunk = fh.read()
+    all_lines = chunk.decode("utf-8", errors="replace").splitlines()
+    return {
+        "source": label,
+        "lines": count,
+        "exists": True,
+        "content": "\n".join(all_lines[-count:]),
+    }
+
+
+def run_proc_list() -> dict[str, Any]:
+    user = ""
+    try:
+        user = os.environ.get("USER") or ""
+        if not user and hasattr(os, "getuid"):
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        user = str(os.getuid()) if hasattr(os, "getuid") else ""
+    argv = ["ps", "-u", user, "-o", "pid=,pcpu=,pmem=,args="] if user else ["ps", "-o", "pid=,pcpu=,pmem=,args="]
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, shell=False)
+    processes = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(processes) >= 200:
+            break
+        m = re.match(r"^(\d+)\s+(\S+)\s+(\S+)\s+(.*)$", line)
+        if m:
+            processes.append({"pid": int(m.group(1)), "cpu": m.group(2), "mem": m.group(3), "command": m.group(4)[:300]})
+        else:
+            processes.append({"pid": None, "cpu": "", "mem": "", "command": line[:300]})
+    return {"user": user or "current", "count": len(processes), "processes": processes}
+
+
+def run_cron_list() -> dict[str, Any]:
+    try:
+        proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5, shell=False)
+    except FileNotFoundError:
+        return {"entries": [], "note": "crontab command is not available on this host."}
+    if proc.returncode != 0:
+        if re.search(r"no crontab", proc.stderr or "", re.IGNORECASE):
+            return {"entries": [], "note": "No crontab configured for this user."}
+        raise RuntimeError((proc.stderr or "crontab failed").strip())
+    entries = [line.rstrip() for line in proc.stdout.splitlines() if line.strip()]
+    return {"entries": entries, "note": None}
+
+
 def run_fs_delete(config: dict[str, Any], rel_path: Any, recursive: bool = False) -> dict[str, Any]:
     if config["readOnly"]:
         raise ValueError("Server is running in --read-only mode.")
@@ -413,12 +670,22 @@ def run_shell_exec(config: dict[str, Any], command: Any, rel_cwd: str = ".", tim
 def execute_tool(config: dict[str, Any], name: str, args: dict[str, Any]) -> Any:
     if name == "host_info":
         return run_host_info(config)
+    if name == "log_tail":
+        return run_log_tail(config, args.get("path", "tunnel"), args.get("lines", 50))
+    if name == "proc_list":
+        return run_proc_list()
+    if name == "cron_list":
+        return run_cron_list()
     if name == "fs_list":
         return run_fs_list(config, args.get("path", "."))
+    if name == "fs_search":
+        return run_fs_search(config, args.get("query"), args.get("path", "."), bool(args.get("content", False)), args.get("maxResults", 50))
     if name == "fs_read":
         return run_fs_read(config, args.get("path"))
     if name == "fs_write":
         return run_fs_write(config, args.get("path"), args.get("content"))
+    if name == "fs_patch":
+        return run_fs_patch(config, args.get("path"), args.get("search"), args.get("replace"), bool(args.get("replaceAll", False)))
     if name == "fs_delete":
         return run_fs_delete(config, args.get("path"), bool(args.get("recursive", False)))
     if name == "cpanel_uapi":
@@ -536,13 +803,25 @@ def make_handler(config: dict[str, Any]):
 
                 if pathname == "/api/v1/host/info" and method == "GET":
                     self.send_json(200, run_host_info(config))
+                elif pathname == "/api/v1/logs/tail" and method == "GET":
+                    self.send_json(200, run_log_tail(config, qs.get("path", ["tunnel"])[0], qs.get("lines", ["50"])[0]))
+                elif pathname == "/api/v1/proc/list" and method == "GET":
+                    self.send_json(200, run_proc_list())
+                elif pathname == "/api/v1/cron/list" and method == "GET":
+                    self.send_json(200, run_cron_list())
                 elif pathname == "/api/v1/fs/list" and method == "GET":
                     self.send_json(200, run_fs_list(config, qs.get("path", ["."])[0]))
+                elif pathname == "/api/v1/fs/search" and method == "GET":
+                    content_flag = qs.get("content", ["false"])[0].lower() in ("true", "1")
+                    self.send_json(200, run_fs_search(config, qs.get("query", [""])[0], qs.get("path", ["."])[0], content_flag, qs.get("maxResults", ["50"])[0]))
                 elif pathname == "/api/v1/fs/read" and method == "GET":
                     self.send_json(200, run_fs_read(config, qs.get("path", [""])[0]))
                 elif pathname == "/api/v1/fs/write" and method == "POST":
                     body = self.read_json()
                     self.send_json(200, run_fs_write(config, body.get("path"), body.get("content")))
+                elif pathname == "/api/v1/fs/patch" and method == "POST":
+                    body = self.read_json()
+                    self.send_json(200, run_fs_patch(config, body.get("path"), body.get("search"), body.get("replace"), bool(body.get("replaceAll", False))))
                 elif pathname == "/api/v1/fs/delete" and method == "DELETE":
                     body = self.read_json()
                     rel = body.get("path") or qs.get("path", [""])[0]
@@ -572,6 +851,18 @@ def make_handler(config: dict[str, Any]):
 
 def download_binary(url: str, dest: Path) -> None:
     errors: list[str] = []
+    for cmd in [
+        ["curl", "-4", "-fL", "--show-error", "--connect-timeout", "15", "--retry", "2", url, "-o", str(dest)],
+        ["curl", "-fL", "--show-error", "--connect-timeout", "15", "--retry", "1", url, "-o", str(dest)],
+    ]:
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
+            return
+        except Exception as exc:
+            detail = getattr(exc, "stderr", "") or str(exc)
+            errors.append(f"{cmd[0]}{' -4' if '-4' in cmd else ''}: {str(detail).strip()}")
+            dest.unlink(missing_ok=True)
+
     try:
         req = urllib.request.Request(url, headers={"User-Agent": f"fik/{VERSION}"})
         with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as out:
@@ -581,17 +872,19 @@ def download_binary(url: str, dest: Path) -> None:
         errors.append(f"urllib: {exc}")
         dest.unlink(missing_ok=True)
 
-    for cmd in [
-        ["curl", "-fL", "--show-error", "--connect-timeout", "20", "--retry", "2", url, "-o", str(dest)],
-        ["wget", "-q", "--timeout=20", "--tries=2", "-O", str(dest), url],
-    ]:
-        try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
-            return
-        except Exception as exc:
-            detail = getattr(exc, "stderr", "") or str(exc)
-            errors.append(f"{cmd[0]}: {str(detail).strip()}")
-            dest.unlink(missing_ok=True)
+    try:
+        subprocess.run(
+            ["wget", "-q", "--timeout=20", "--tries=2", "-O", str(dest), url],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        return
+    except Exception as exc:
+        detail = getattr(exc, "stderr", "") or str(exc)
+        errors.append(f"wget: {str(detail).strip()}")
+        dest.unlink(missing_ok=True)
 
     raise RuntimeError(
         "Failed to download cloudflared.\n"
@@ -712,6 +1005,137 @@ def start_tunnel(cloudflared_bin: str, local_port: int) -> tuple[str, int]:
     )
 
 
+def probe_url_status(url: str, timeout_sec: int = 6) -> dict[str, Any]:
+    last_err = ""
+    if shutil.which("curl"):
+        try:
+            proc = subprocess.run(
+                ["curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "4", "--max-time", str(timeout_sec), url],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec + 2,
+                shell=False,
+            )
+            code_str = proc.stdout.strip()
+            if code_str.isdigit() and int(code_str) > 0:
+                code = int(code_str)
+                return {"ok": code == 200, "status": code, "via": "curl -4"}
+            last_err = (proc.stderr or "").strip()
+        except Exception as exc:
+            last_err = str(exc)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"fik/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return {"ok": resp.status == 200, "status": resp.status, "via": "urllib"}
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "status": exc.code, "via": "urllib"}
+    except Exception as exc:
+        return {"ok": False, "status": 0, "error": last_err or str(exc)}
+
+
+def probe_public_health(tunnel_url: str) -> dict[str, Any]:
+    health_url = f"{tunnel_url}/health"
+    last: dict[str, Any] = {"ok": False, "status": 0, "error": "no attempt"}
+    for attempt in range(6):
+        last = probe_url_status(health_url, 5)
+        if last.get("ok"):
+            return last
+        if attempt < 5:
+            time.sleep(2)
+    return last
+
+
+def write_bg_status(payload: dict[str, Any]) -> None:
+    try:
+        ensure_dirs()
+        BG_STATUS_FILE.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(BG_STATUS_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def read_bg_status() -> dict[str, Any] | None:
+    try:
+        return json.loads(BG_STATUS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def detect_background_method() -> str:
+    if shutil.which("tmux"):
+        return "tmux"
+    if shutil.which("screen"):
+        return "screen"
+    return "nohup"
+
+
+def launch_background(flags: dict[str, Any]) -> None:
+    ensure_dirs()
+    if stop_existing_session():
+        print("[fik] Stopped previous session.")
+    method = detect_background_method()
+    script_path = os.path.abspath(__file__)
+    child_args = [sys.executable, script_path, "start", "--bg-child", "--port", str(flags["port"]), "--home", flags["home"]]
+    if flags["readOnly"]:
+        child_args.append("--read-only")
+    if flags["noShell"]:
+        child_args.append("--no-shell")
+    if flags["noTunnel"]:
+        child_args.append("--no-tunnel")
+
+    try:
+        BG_LOG_FILE.write_text("", encoding="utf-8")
+        os.chmod(BG_LOG_FILE, 0o600)
+    except OSError:
+        pass
+    write_bg_status({"status": "launching", "method": method, "startedAt": time.time()})
+
+    shell_wrap = 'log="$1"; shift; exec "$@" >"$log" 2>&1'
+    if method == "tmux":
+        subprocess.run(["tmux", "kill-session", "-t", BG_SESSION_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["tmux", "new-session", "-d", "-s", BG_SESSION_NAME, "--", "sh", "-c", shell_wrap, "_", str(BG_LOG_FILE), *child_args],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    elif method == "screen":
+        subprocess.run(["screen", "-S", BG_SESSION_NAME, "-X", "quit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["screen", "-dmS", BG_SESSION_NAME, "sh", "-c", shell_wrap, "_", str(BG_LOG_FILE), *child_args],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        with open(BG_LOG_FILE, "w", encoding="utf-8") as log_f:
+            os.chmod(BG_LOG_FILE, 0o600)
+            cmd = ["nohup", *child_args] if shutil.which("nohup") else child_args
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+
+    print(f"[fik] Starting in background via {method}...")
+    deadline = time.time() + 240.0
+    last_count = 0
+    while time.time() < deadline:
+        try:
+            lines = [ln for ln in BG_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines() if ln]
+            while last_count < len(lines):
+                line = lines[last_count]
+                last_count += 1
+                if line.startswith("[fik] ") and not line.startswith("[fik] Error:"):
+                    print(line)
+        except OSError:
+            pass
+        st = read_state()
+        if st and is_process_alive(st.get("serverPid")):
+            st["backgroundMode"] = method
+            st["sessionName"] = None if method == "nohup" else BG_SESSION_NAME
+            write_state(st)
+            print_banner(st)
+            return
+        bg = read_bg_status()
+        if bg and bg.get("status") == "error":
+            raise RuntimeError(str(bg.get("error") or "Background start failed. Check ~/.fik/bg.log"))
+        if bg and bg.get("pid") and not is_process_alive(bg.get("pid")) and not read_state():
+            tail = read_log_tail(BG_LOG_FILE)
+            raise RuntimeError("Background process exited early." + (f"\n{tail}" if tail else ""))
+        time.sleep(0.2)
+    tail = read_log_tail(BG_LOG_FILE)
+    raise RuntimeError("Timed out waiting for background session." + (f"\n{tail}" if tail else ""))
+
+
 def print_banner(state: dict[str, Any]) -> None:
     border = "-" * 68
     cfg = {
@@ -732,12 +1156,15 @@ def print_banner(state: dict[str, Any]) -> None:
     print(f"API Key:  {state['apiKey']}")
     print(f"Header:   Authorization: Bearer {state['apiKey']}")
     print(f"Mode:     {state['mode']}  |  Root: {state['home']}")
+    if state.get("backgroundMode"):
+        sess = f": {state['sessionName']}" if state.get("sessionName") else ""
+        print(f"Session:  background ({state['backgroundMode']}{sess})")
     print("")
     print("Agent Config (JSON):")
     print(json.dumps(cfg, indent=2))
     print(border)
     print("Link expired? Just run `start fik` again for a new key & tunnel.")
-    print("Stop anytime with: fik stop   |   Check status with: fik status")
+    print("Stop: fik stop   |   Status: fik status   |   Check: fik doctor")
     print("")
 
 
@@ -748,6 +1175,9 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
         "readOnly": False,
         "noShell": False,
         "noTunnel": False,
+        "keepalive": False,
+        "background": False,
+        "bgChild": False,
         "showKey": False,
         "port": 0,
         "home": str(Path.home()),
@@ -756,7 +1186,7 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
     i = 0
     while i < len(args):
         tok = args[i]
-        if tok in ("start", "stop", "status", "restart", "uninstall", "help", "serve", "version"):
+        if tok in ("start", "stop", "status", "restart", "doctor", "uninstall", "help", "serve", "version"):
             command = tok
         elif tok == "fik":
             pass
@@ -766,6 +1196,12 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
             flags["noShell"] = True
         elif tok == "--no-tunnel":
             flags["noTunnel"] = True
+        elif tok == "--keepalive":
+            flags["keepalive"] = True
+        elif tok in ("--background", "--bg"):
+            flags["background"] = True
+        elif tok == "--bg-child":
+            flags["bgChild"] = True
         elif tok == "--show-key":
             flags["showKey"] = True
         elif tok == "--port" and i + 1 < len(args):
@@ -806,8 +1242,14 @@ def run_serve(flags: dict[str, Any]) -> None:
 
 
 def run_start(flags: dict[str, Any]) -> None:
+    if flags["background"] and not flags["bgChild"]:
+        launch_background(flags)
+        return
+
     ensure_dirs()
-    if stop_existing_session():
+    if flags["bgChild"]:
+        write_bg_status({"status": "starting", "pid": os.getpid()})
+    elif stop_existing_session():
         print("[fik] Stopped previous session.")
 
     api_key = f"fik_{secrets.token_urlsafe(24)}"
@@ -851,23 +1293,38 @@ def run_start(flags: dict[str, Any]) -> None:
 
     tunnel_url = f"http://127.0.0.1:{info['port']}"
     tunnel_pid: int | None = None
+    public_health = "local-only"
     if not flags["noTunnel"]:
         try:
             cf_bin = resolve_cloudflared()
             print("[fik] Opening temporary Cloudflare quick tunnel...")
             tunnel_url, tunnel_pid = start_tunnel(cf_bin, info["port"])
+            check = probe_public_health(tunnel_url)
+            if check.get("ok"):
+                public_health = "ok"
+                print(f"[fik] Public health check: OK (HTTP {check.get('status')})")
+            else:
+                public_health = "unreachable"
+                detail = f"HTTP {check['status']}" if check.get("status") else str(check.get("error") or "unreachable")
+                print(f'[fik] Warning: Public health check failed for {tunnel_url}/health ({detail}). Tunnel may still be propagating or outbound HTTPS may be blocked. Run "fik doctor" to inspect.')
         except Exception:
             kill_pid(info["pid"])
             raise
 
+    prev_bg = read_bg_status() if flags["bgChild"] else None
+    bg_method = prev_bg.get("method") if prev_bg else None
     state = {
         "version": VERSION,
         "runtime": "python",
         "serverPid": info["pid"],
         "tunnelPid": tunnel_pid,
+        "workerPid": os.getpid() if flags["bgChild"] else None,
+        "backgroundMode": bg_method,
+        "sessionName": BG_SESSION_NAME if (bg_method and bg_method != "nohup") else None,
         "port": info["port"],
         "home": flags["home"],
         "mode": mode,
+        "publicHealth": public_health,
         "tunnelUrl": tunnel_url,
         "mcpUrl": f"{tunnel_url}/mcp",
         "apiUrl": f"{tunnel_url}/api/v1",
@@ -875,7 +1332,101 @@ def run_start(flags: dict[str, Any]) -> None:
         "startedAt": datetime.now(timezone.utc).isoformat(),
     }
     write_state(state)
+    if flags["bgChild"]:
+        write_bg_status({"status": "running", "pid": os.getpid(), "method": bg_method})
+        run_keepalive_loop(info["port"], silent=True)
+        return
     print_banner(state)
+    sys.stdout.flush()
+    if flags["keepalive"]:
+        run_keepalive_loop(info["port"], silent=False)
+
+
+def run_keepalive_loop(port: int, silent: bool = False) -> None:
+    stopped = False
+
+    def _stop(_sig: int, _frame: Any) -> None:
+        nonlocal stopped
+        stopped = True
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    while not stopped:
+        for _ in range(60):
+            if stopped:
+                return
+            time.sleep(1)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5):
+                pass
+        except Exception:
+            pass
+        if not silent:
+            try:
+                sys.stdout.write("\0")
+                sys.stdout.flush()
+            except Exception:
+                return
+
+
+def run_doctor() -> None:
+    print(f"fik doctor (v{VERSION}, python {platform.python_version()}, {sys.platform}/{platform.machine()})")
+    print("")
+    local_bin = str(Path.home() / ".local" / "bin")
+    in_path = local_bin in os.environ.get("PATH", "").split(os.pathsep)
+    path_msg = 'yes' if in_path else 'no (add export PATH="$HOME/.local/bin:$PATH")'
+    print(f"[{'OK' if in_path else 'WARN'}] ~/.local/bin in PATH: {path_msg}")
+
+    test_url = "https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh"
+    if shutil.which("curl"):
+        v4 = probe_url_status(test_url, 8)
+        print(f"[{'OK' if v4.get('ok') else 'FAIL'}] GitHub reachability (curl -4): {'HTTP ' + str(v4['status']) if v4.get('ok') else v4.get('error') or 'HTTP ' + str(v4.get('status'))}")
+        try:
+            p = subprocess.run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "5", "--max-time", "8", test_url], capture_output=True, text=True, timeout=10, shell=False)
+            code = p.stdout.strip()
+            print(f"[{'OK' if code == '200' else 'WARN'}] GitHub reachability (default curl): HTTP {code or 'failed'}")
+        except Exception:
+            print("[WARN] GitHub reachability (default curl): failed (use curl -4)")
+    else:
+        print("[WARN] curl not found")
+
+    cf_found = ""
+    for candidate in ["cloudflared", str(BIN_DIR / "cloudflared"), str(Path.home() / ".local" / "bin" / "cloudflared"), "/usr/local/bin/cloudflared"]:
+        try:
+            p = subprocess.run([candidate, "--version"], capture_output=True, text=True, timeout=4, shell=False)
+            if p.returncode == 0:
+                cf_found = f"{candidate} ({(p.stdout or p.stderr).strip().splitlines()[0]})"
+                break
+        except Exception:
+            pass
+    print(f"[{'OK' if cf_found else 'WARN'}] cloudflared: {cf_found or 'not installed yet (downloads on start fik)'}")
+
+    bg_tools = [t for t in ("tmux", "screen", "nohup") if shutil.which(t)]
+    print(f"[{'OK' if bg_tools else 'WARN'}] Background tools: {', '.join(bg_tools) if bg_tools else 'none'}")
+
+    has_uapi = os.path.exists("/usr/bin/uapi") or bool(shutil.which("uapi"))
+    print(f"[{'OK' if has_uapi else 'INFO'}] cPanel uapi: {'available' if has_uapi else 'not found (non-cPanel host)'}")
+
+    state = read_state()
+    if not state:
+        print("[INFO] Active session: none")
+        return
+    srv_live = is_process_alive(state.get("serverPid"))
+    print(f"[{'OK' if srv_live else 'FAIL'}] Local server PID {state.get('serverPid')}: {'running' if srv_live else 'stopped'}")
+    t_pid = state.get("tunnelPid")
+    if t_pid:
+        tun_live = is_process_alive(t_pid)
+        print(f"[{'OK' if tun_live else 'FAIL'}] Tunnel PID {t_pid}: {'running' if tun_live else 'stopped'}")
+    if state.get("backgroundMode"):
+        sess = f" ({state['sessionName']})" if state.get("sessionName") else ""
+        print(f"[INFO] Background mode: {state['backgroundMode']}{sess}")
+    if srv_live:
+        lc = probe_url_status(f"http://127.0.0.1:{state['port']}/health", 4)
+        print(f"[{'OK' if lc.get('ok') else 'FAIL'}] Local /health: {'HTTP 200' if lc.get('ok') else lc.get('error') or 'HTTP ' + str(lc.get('status'))}")
+    t_url = str(state.get("tunnelUrl") or "")
+    if t_url.startswith("https://"):
+        pc = probe_url_status(f"{t_url}/health", 6)
+        print(f"[{'OK' if pc.get('ok') else 'FAIL'}] Public /health: {'HTTP 200' if pc.get('ok') else pc.get('error') or 'HTTP ' + str(pc.get('status'))}")
 
 
 def remove_if_matches(file_path: Path, marker: str | None) -> bool:
@@ -916,16 +1467,19 @@ Usage:
   fik restart [options]   Rotate API key and open a fresh tunnel
   fik stop                Stop running server and tunnel
   fik status [--show-key] Check active tunnel status
+  fik doctor              Diagnose host connectivity, cloudflared, and session health
   uninstall fik           Stop fik and remove CLI files and state
   fik uninstall           Same as "uninstall fik"
   fik version             Print version
 
 Options:
-  --read-only             Only allow host_info, fs_list, and fs_read
+  --read-only             Only allow read-only host and file tools
   --no-shell              Allow files & cPanel UAPI, disable shell_exec
   --port <number>         Bind local server to a specific port on 127.0.0.1
   --home <dir>            Confine file operations to <dir> (default: $HOME)
-  --no-tunnel             Run local API + MCP server without Cloudflare Tunnel""")
+  --no-tunnel             Run local API + MCP server without Cloudflare Tunnel
+  --keepalive             Silent no-log ping every 60s to keep terminal alive
+  --background, --bg      Detach session using tmux, screen, or nohup""")
 
 
 def main() -> None:
@@ -940,6 +1494,8 @@ def main() -> None:
         print("[fik] Stopped running server and tunnel." if stop_existing_session() else "[fik] No active session found.")
     elif cmd == "uninstall":
         run_uninstall()
+    elif cmd == "doctor":
+        run_doctor()
     elif cmd == "status":
         state = read_state()
         if not state or not is_process_alive(state.get("serverPid")):
@@ -951,10 +1507,18 @@ def main() -> None:
         print(f"      MCP URL: {state['mcpUrl']}")
         print(f"      API URL: {state['apiUrl']}")
         print(f"      Tunnel:  {t_status}")
+        if state.get("backgroundMode"):
+            sess = f": {state['sessionName']}" if state.get("sessionName") else ""
+            print(f"      Session: background ({state['backgroundMode']}{sess})")
         print(f"      Started: {state['startedAt']}")
         print(f"      API Key: {state['apiKey']}" if flags["showKey"] else "      API Key: (hidden — pass --show-key to display)")
     else:
-        run_start(flags)
+        try:
+            run_start(flags)
+        except Exception as exc:
+            if flags["bgChild"]:
+                write_bg_status({"status": "error", "pid": os.getpid(), "error": str(exc)})
+            raise
 
 
 if __name__ == "__main__":

@@ -31,6 +31,14 @@ test('buildStartCommand reflects flags cleanly', () => {
     buildStartCommand({ readOnly: false, noShell: true, port: 'abc', home: '' }),
     'start fik --no-shell'
   );
+  assert.equal(
+    buildStartCommand({ readOnly: false, noShell: false, keepalive: true, background: false, port: '', home: '' }),
+    'start fik --keepalive'
+  );
+  assert.equal(
+    buildStartCommand({ readOnly: false, noShell: false, keepalive: true, background: true, port: '', home: '' }),
+    'start fik --background'
+  );
 });
 
 test('generatePreviewBundle produces unique keys and valid MCP config', () => {
@@ -44,11 +52,17 @@ test('generatePreviewBundle produces unique keys and valid MCP config', () => {
   assert.equal(json.mcpServers['fik-host'].url, a.mcpUrl);
   assert.equal(json.mcpServers['fik-host'].headers.Authorization, `Bearer ${a.apiKey}`);
   assert.ok(buildAgentPrompt(a).includes(a.apiKey));
+  assert.ok(buildAgentPrompt(a, 'claude').includes('claude mcp add'));
+  assert.ok(buildAgentPrompt(a, 'openbot').includes('OpenBot'));
+  const cursorJson = buildMcpJson(a, 'cursor');
+  assert.equal('type' in cursorJson.mcpServers['fik-host'], false);
 });
 
 test('filterTools matches category and search query', () => {
+  assert.equal(FIK_TOOLS.length, 12);
   assert.equal(filterTools(FIK_TOOLS, 'all', '').length, FIK_TOOLS.length);
-  assert.equal(filterTools(FIK_TOOLS, 'files', '').length, 4);
+  assert.equal(filterTools(FIK_TOOLS, 'files', '').length, 6);
+  assert.equal(filterTools(FIK_TOOLS, 'host', '').length, 4);
   const cpanel = filterTools(FIK_TOOLS, 'all', 'cpanel');
   assert.equal(cpanel.length, 1);
   assert.equal(cpanel[0].name, 'cpanel_uapi');
@@ -129,6 +143,17 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
   assert.ok(goCli.includes('uninstall'));
   assert.ok(fs.readFileSync('go.mod', 'utf8').includes('module github.com/Andijabir/Fik'));
   assert.ok(fs.readFileSync('.github/workflows/release.yml', 'utf8').includes("CGO_ENABLED: '0'"));
+
+  for (const [label, src] of [
+    ['fik.mjs', cli],
+    ['fik.py', pyCli],
+    ['fik.rb', rbCli],
+    ['cmd/fik/main.go', goCli],
+  ] as const) {
+    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background']) {
+      assert.ok(src.includes(token), `${label} missing ${token}`);
+    }
+  }
 });
 
 test('dry-run MCP handler enforces read-only and no-shell modes', () => {
@@ -147,7 +172,7 @@ test('dry-run MCP handler enforces read-only and no-shell modes', () => {
     home: '',
   });
   const readOnlyNames = ((readOnlyList.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
-  assert.deepEqual(readOnlyNames, ['host_info', 'fs_list', 'fs_read']);
+  assert.deepEqual(readOnlyNames, ['host_info', 'log_tail', 'proc_list', 'cron_list', 'fs_list', 'fs_search', 'fs_read']);
 
   const blockedShell = handleDryRunRpc(
     {

@@ -25,9 +25,14 @@ const STATE_FILE = path.join(FIK_DIR, 'state.json');
 const LOG_FILE = path.join(FIK_DIR, 'fik.log');
 const SERVER_LOG_FILE = path.join(FIK_DIR, 'server.log');
 const TUNNEL_LOG_FILE = path.join(FIK_DIR, 'tunnel.log');
+const BG_LOG_FILE = path.join(FIK_DIR, 'bg.log');
+const BG_STATUS_FILE = path.join(FIK_DIR, 'bg-status.json');
+const BG_SESSION_NAME = 'fik-session';
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SHELL_OUTPUT = 128 * 1024;
+const MAX_SEARCH_FILES = 2000;
+const SKIP_SEARCH_DIRS = new Set(['node_modules', '.git', '.hg', '.svn']);
 
 function ensureDirs() {
   fs.mkdirSync(FIK_DIR, { recursive: true, mode: 0o700 });
@@ -82,14 +87,38 @@ function killPid(pid) {
   }
 }
 
+function stopBackgroundSession(state) {
+  if (!state || !state.backgroundMode) return;
+  const session = state.sessionName || BG_SESSION_NAME;
+  if (state.backgroundMode === 'tmux') {
+    try {
+      spawn('tmux', ['kill-session', '-t', session], { stdio: 'ignore' });
+    } catch {}
+  } else if (state.backgroundMode === 'screen') {
+    try {
+      spawn('screen', ['-S', session, '-X', 'quit'], { stdio: 'ignore' });
+    } catch {}
+  }
+}
+
 function stopExistingSession() {
   const state = readState();
   if (!state) return false;
-  const hadLive = isProcessAlive(state.tunnelPid) || isProcessAlive(state.serverPid);
+  const hadLive =
+    isProcessAlive(state.tunnelPid) ||
+    isProcessAlive(state.serverPid) ||
+    isProcessAlive(state.workerPid);
+  killPid(state.workerPid);
   killPid(state.tunnelPid);
   killPid(state.serverPid);
+  stopBackgroundSession(state);
   try {
     fs.unlinkSync(STATE_FILE);
+  } catch {
+    // Already removed
+  }
+  try {
+    fs.unlinkSync(BG_STATUS_FILE);
   } catch {
     // Already removed
   }
@@ -103,6 +132,9 @@ function parseArgs(argv) {
     readOnly: false,
     noShell: false,
     noTunnel: false,
+    keepalive: false,
+    background: false,
+    bgChild: false,
     showKey: false,
     port: 0,
     home: os.homedir(),
@@ -112,7 +144,7 @@ function parseArgs(argv) {
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
-    if (token === 'start' || token === 'stop' || token === 'status' || token === 'restart' || token === 'uninstall' || token === 'help' || token === 'serve' || token === 'version') {
+    if (token === 'start' || token === 'stop' || token === 'status' || token === 'restart' || token === 'doctor' || token === 'uninstall' || token === 'help' || token === 'serve' || token === 'version') {
       command = token;
       continue;
     }
@@ -123,6 +155,9 @@ function parseArgs(argv) {
     if (token === '--read-only') flags.readOnly = true;
     else if (token === '--no-shell') flags.noShell = true;
     else if (token === '--no-tunnel') flags.noTunnel = true;
+    else if (token === '--keepalive') flags.keepalive = true;
+    else if (token === '--background' || token === '--bg') flags.background = true;
+    else if (token === '--bg-child') flags.bgChild = true;
     else if (token === '--show-key') flags.showKey = true;
     else if (token === '--daemon') flags.daemon = true;
     else if (token === '--port' && args[i + 1]) {
@@ -237,6 +272,28 @@ function getToolDefinitions(config) {
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
     {
+      name: 'log_tail',
+      description: 'Read the last N lines (default 50, max 500) of a confined file or shortcut (fik, tunnel, server).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Shortcut ("fik", "tunnel", "server") or relative file path' },
+          lines: { type: 'number', description: 'Number of trailing lines (default 50, max 500)' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'proc_list',
+      description: 'List running processes owned by the current host user (ps -u).',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    {
+      name: 'cron_list',
+      description: 'List crontab entries for the current host user (crontab -l).',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    {
       name: 'fs_list',
       description: 'List files and directories inside the confined host root.',
       inputSchema: {
@@ -244,6 +301,21 @@ function getToolDefinitions(config) {
         properties: {
           path: { type: 'string', description: 'Relative path from host root (defaults to ".")' },
         },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'fs_search',
+      description: 'Search filenames and optional text content inside the confined host root.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Substring to match against names or file contents' },
+          path: { type: 'string', description: 'Relative directory to search (defaults to ".")' },
+          content: { type: 'boolean', description: 'Also search inside text files (default false)' },
+          maxResults: { type: 'number', description: 'Max matches to return (default 50, max 200)' },
+        },
+        required: ['query'],
         additionalProperties: false,
       },
     },
@@ -273,6 +345,21 @@ function getToolDefinitions(config) {
             content: { type: 'string', description: 'UTF-8 content to write' },
           },
           required: ['path', 'content'],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: 'fs_patch',
+        description: 'Apply an exact find-and-replace edit in a confined UTF-8 file.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative file path from host root' },
+            search: { type: 'string', description: 'Exact text to find' },
+            replace: { type: 'string', description: 'Replacement text' },
+            replaceAll: { type: 'boolean', description: 'Replace every match instead of requiring a unique match' },
+          },
+          required: ['path', 'search', 'replace'],
           additionalProperties: false,
         },
       },
@@ -417,6 +504,225 @@ function runFsWrite(config, relPath, content) {
   };
 }
 
+function runFsSearch(config, query, relPath = '.', searchContent = false, maxResults = 50) {
+  if (typeof query !== 'string' || !query.trim()) {
+    throw new Error('Missing required "query" string.');
+  }
+  const needle = query.toLowerCase();
+  const limit = Math.min(Math.max(Number(maxResults) || 50, 1), 200);
+  const { realRoot, target } = resolveConfinedPath(config.home, relPath);
+  const stat = fs.statSync(target);
+  if (!stat.isDirectory()) {
+    throw new Error('Search target path is not a directory.');
+  }
+
+  const matches = [];
+  let scanned = 0;
+  let truncated = false;
+  const stack = [target];
+
+  while (stack.length > 0 && matches.length < limit && scanned < MAX_SEARCH_FILES) {
+    const dir = stack.pop();
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (matches.length >= limit || scanned >= MAX_SEARCH_FILES) {
+        truncated = true;
+        break;
+      }
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIP_SEARCH_DIRS.has(entry.name)) {
+          stack.push(full);
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      scanned += 1;
+      const rel = path.relative(realRoot, full);
+      const nameHit = entry.name.toLowerCase().includes(needle);
+      let contentHit = null;
+
+      if (searchContent) {
+        try {
+          const st = fs.statSync(full);
+          if (st.size <= MAX_READ_BYTES) {
+            const buf = fs.readFileSync(full);
+            if (!buf.subarray(0, 1024).includes(0)) {
+              const lines = buf.toString('utf8').split(/\\r?\\n/);
+              for (let i = 0; i < lines.length; i++) {
+                if (lines[i].toLowerCase().includes(needle)) {
+                  contentHit = { line: i + 1, snippet: lines[i].slice(0, 200) };
+                  break;
+                }
+              }
+            }
+          }
+        } catch {
+          // Skip unreadable files
+        }
+      }
+
+      if (nameHit || contentHit) {
+        matches.push({
+          path: rel,
+          matchType: nameHit && contentHit ? 'both' : nameHit ? 'name' : 'content',
+          ...(contentHit || {}),
+        });
+      }
+    }
+  }
+
+  if (stack.length > 0 && scanned >= MAX_SEARCH_FILES) truncated = true;
+  return {
+    query,
+    path: path.relative(realRoot, target) || '.',
+    contentSearch: Boolean(searchContent),
+    matches,
+    scanned,
+    truncated,
+  };
+}
+
+function runFsPatch(config, relPath, search, replace, replaceAll = false) {
+  if (config.readOnly) throw new Error('Server is running in --read-only mode.');
+  if (typeof relPath !== 'string' || !relPath.trim()) {
+    throw new Error('Missing required "path" string.');
+  }
+  if (typeof search !== 'string' || search.length === 0) {
+    throw new Error('Missing required non-empty "search" string.');
+  }
+  if (typeof replace !== 'string') {
+    throw new Error('Missing required "replace" string.');
+  }
+  const { realRoot, target } = resolveConfinedPath(config.home, relPath);
+  const stat = fs.statSync(target);
+  if (!stat.isFile()) {
+    throw new Error('Target path is not a regular file.');
+  }
+  if (stat.size > MAX_BODY_BYTES) {
+    throw new Error('File exceeds 1 MB patch limit.');
+  }
+  const original = fs.readFileSync(target, 'utf8');
+  const parts = original.split(search);
+  const count = parts.length - 1;
+  if (count === 0) {
+    throw new Error('Search text was not found in target file.');
+  }
+  if (count > 1 && !replaceAll) {
+    throw new Error(\`Search text matched \${count} times. Provide more context or pass replaceAll: true.\`);
+  }
+  const updated = replaceAll ? parts.join(replace) : original.replace(search, () => replace);
+  if (Buffer.byteLength(updated, 'utf8') > MAX_BODY_BYTES) {
+    throw new Error('Patched file exceeds 1 MB size limit.');
+  }
+  fs.writeFileSync(target, updated, 'utf8');
+  return {
+    ok: true,
+    path: path.relative(realRoot, target),
+    replacements: replaceAll ? count : 1,
+  };
+}
+
+function runLogTail(config, sourcePath = 'tunnel', lines = 50) {
+  const count = Math.min(Math.max(Number(lines) || 50, 1), 500);
+  const shortcuts = {
+    fik: LOG_FILE,
+    tunnel: TUNNEL_LOG_FILE,
+    server: SERVER_LOG_FILE,
+  };
+  const key = typeof sourcePath === 'string' && sourcePath.trim() ? sourcePath.trim() : 'tunnel';
+  const isShortcut = Object.prototype.hasOwnProperty.call(shortcuts, key);
+  let target = '';
+  let label = key;
+
+  if (isShortcut) {
+    target = shortcuts[key];
+    if (!fs.existsSync(target)) {
+      return { source: label, lines: count, exists: false, content: '' };
+    }
+  } else {
+    const resolved = resolveConfinedPath(config.home, key);
+    target = resolved.target;
+    label = path.relative(resolved.realRoot, target);
+    const st = fs.statSync(target);
+    if (!st.isFile()) {
+      throw new Error('Target path is not a regular file.');
+    }
+  }
+
+  const st = fs.statSync(target);
+  const maxChunk = 256 * 1024;
+  const start = Math.max(0, st.size - maxChunk);
+  const len = st.size - start;
+  const buf = Buffer.alloc(len);
+  const fd = fs.openSync(target, 'r');
+  try {
+    fs.readSync(fd, buf, 0, len, start);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const allLines = buf.toString('utf8').split(/\\r?\\n/);
+  if (allLines.length > 0 && allLines[allLines.length - 1] === '') allLines.pop();
+  return {
+    source: label,
+    lines: count,
+    exists: true,
+    content: allLines.slice(-count).join('\\n'),
+  };
+}
+
+async function runProcList() {
+  let user = '';
+  try {
+    user = os.userInfo().username;
+  } catch {
+    user = '';
+  }
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : '';
+  const selector = user || uid;
+  const args = selector
+    ? ['-u', selector, '-o', 'pid=,pcpu=,pmem=,args=']
+    : ['-o', 'pid=,pcpu=,pmem=,args='];
+  const { stdout } = await execFileAsync('ps', args, { timeout: 5000, maxBuffer: MAX_SHELL_OUTPUT });
+  const processes = stdout
+    .split(/\\r?\\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 200)
+    .map((line) => {
+      const m = line.match(/^(\\d+)\\s+(\\S+)\\s+(\\S+)\\s+(.*)$/);
+      if (!m) return { pid: null, cpu: '', mem: '', command: line };
+      return { pid: Number(m[1]), cpu: m[2], mem: m[3], command: m[4].slice(0, 300) };
+    });
+  return { user: selector || 'current', count: processes.length, processes };
+}
+
+async function runCronList() {
+  try {
+    const { stdout } = await execFileAsync('crontab', ['-l'], { timeout: 5000, maxBuffer: MAX_SHELL_OUTPUT });
+    const entries = stdout
+      .split(/\\r?\\n/)
+      .map((line) => line.trimEnd())
+      .filter((line) => line.trim().length > 0);
+    return { entries, note: null };
+  } catch (err) {
+    const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr || '') : '';
+    if (/no crontab/i.test(stderr)) {
+      return { entries: [], note: 'No crontab configured for this user.' };
+    }
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      return { entries: [], note: 'crontab command is not available on this host.' };
+    }
+    throw new Error(stderr.trim() || (err instanceof Error ? err.message : String(err)));
+  }
+}
+
 function runFsDelete(config, relPath, recursive = false) {
   if (config.readOnly) throw new Error('Server is running in --read-only mode.');
   if (typeof relPath !== 'string' || !relPath.trim()) {
@@ -533,12 +839,22 @@ async function executeTool(config, name, args = {}) {
   switch (name) {
     case 'host_info':
       return runHostInfo(config);
+    case 'log_tail':
+      return runLogTail(config, args.path, args.lines);
+    case 'proc_list':
+      return runProcList();
+    case 'cron_list':
+      return runCronList();
     case 'fs_list':
       return runFsList(config, args.path);
+    case 'fs_search':
+      return runFsSearch(config, args.query, args.path, args.content, args.maxResults);
     case 'fs_read':
       return runFsRead(config, args.path);
     case 'fs_write':
       return runFsWrite(config, args.path, args.content);
+    case 'fs_patch':
+      return runFsPatch(config, args.path, args.search, args.replace, args.replaceAll);
     case 'fs_delete':
       return runFsDelete(config, args.path, args.recursive);
     case 'cpanel_uapi':
@@ -639,8 +955,32 @@ function createServer(config) {
       if (pathname === '/api/v1/host/info' && req.method === 'GET') {
         return sendJson(res, 200, await runHostInfo(config));
       }
+      if (pathname === '/api/v1/logs/tail' && req.method === 'GET') {
+        return sendJson(res, 200, runLogTail(config, parsedUrl.searchParams.get('path') || 'tunnel', parsedUrl.searchParams.get('lines')));
+      }
+      if (pathname === '/api/v1/proc/list' && req.method === 'GET') {
+        return sendJson(res, 200, await runProcList());
+      }
+      if (pathname === '/api/v1/cron/list' && req.method === 'GET') {
+        return sendJson(res, 200, await runCronList());
+      }
       if (pathname === '/api/v1/fs/list' && req.method === 'GET') {
         return sendJson(res, 200, runFsList(config, parsedUrl.searchParams.get('path') || '.'));
+      }
+      if (pathname === '/api/v1/fs/search' && req.method === 'GET') {
+        const contentParam = parsedUrl.searchParams.get('content');
+        const searchContent = contentParam === 'true' || contentParam === '1';
+        return sendJson(
+          res,
+          200,
+          runFsSearch(
+            config,
+            parsedUrl.searchParams.get('query') || '',
+            parsedUrl.searchParams.get('path') || '.',
+            searchContent,
+            parsedUrl.searchParams.get('maxResults')
+          )
+        );
       }
       if (pathname === '/api/v1/fs/read' && req.method === 'GET') {
         return sendJson(res, 200, runFsRead(config, parsedUrl.searchParams.get('path') || ''));
@@ -648,6 +988,10 @@ function createServer(config) {
       if (pathname === '/api/v1/fs/write' && req.method === 'POST') {
         const body = await readJsonBody(req);
         return sendJson(res, 200, runFsWrite(config, body.path, body.content));
+      }
+      if (pathname === '/api/v1/fs/patch' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, runFsPatch(config, body.path, body.search, body.replace, body.replaceAll));
       }
       if (pathname === '/api/v1/fs/delete' && req.method === 'DELETE') {
         const body = await readJsonBody(req);
@@ -681,24 +1025,27 @@ async function downloadWithFetch(url, dest) {
 async function downloadBinary(url, dest) {
   const errors = [];
 
+  for (const args of [
+    ['-4', '-fL', '--show-error', '--connect-timeout', '15', '--retry', '2', url, '-o', dest],
+    ['-fL', '--show-error', '--connect-timeout', '15', '--retry', '1', url, '-o', dest],
+  ]) {
+    try {
+      await execFileAsync('curl', args, { timeout: 180000 });
+      return;
+    } catch (err) {
+      const detail = err && typeof err === 'object' && 'stderr' in err && err.stderr
+        ? String(err.stderr).trim()
+        : err instanceof Error ? err.message : String(err);
+      errors.push(\`curl\${args[0] === '-4' ? ' -4' : ''}: \${detail}\`);
+      try { fs.unlinkSync(dest); } catch {}
+    }
+  }
+
   try {
     await downloadWithFetch(url, dest);
     return;
   } catch (err) {
     errors.push(\`fetch: \${err instanceof Error ? err.message : String(err)}\`);
-    try { fs.unlinkSync(dest); } catch {}
-  }
-
-  try {
-    await execFileAsync('curl', ['-fL', '--show-error', '--connect-timeout', '20', '--retry', '2', url, '-o', dest], {
-      timeout: 180000,
-    });
-    return;
-  } catch (err) {
-    const detail = err && typeof err === 'object' && 'stderr' in err && err.stderr
-      ? String(err.stderr).trim()
-      : err instanceof Error ? err.message : String(err);
-    errors.push(\`curl: \${detail}\`);
     try { fs.unlinkSync(dest); } catch {}
   }
 
@@ -859,6 +1206,148 @@ async function startTunnel(cloudflaredBin, localPort) {
   throw new Error(\`Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log\${tail ? '\\n' + tail : ''}\`);
 }
 
+async function hasCommand(cmd) {
+  try {
+    await execFileAsync('sh', ['-c', 'command -v "$1" >/dev/null 2>&1', '_', cmd], { timeout: 3000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function detectBackgroundMethod() {
+  if (await hasCommand('tmux')) return 'tmux';
+  if (await hasCommand('screen')) return 'screen';
+  return 'nohup';
+}
+
+async function probeUrlStatus(url, timeoutSec = 6) {
+  let lastErr = '';
+  try {
+    const { stdout } = await execFileAsync(
+      'curl',
+      ['-4', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '4', '--max-time', String(timeoutSec), url],
+      { timeout: (timeoutSec + 2) * 1000 }
+    );
+    const code = Number(stdout.trim());
+    if (code > 0) return { ok: code === 200, status: code, via: 'curl -4' };
+  } catch (err) {
+    lastErr = err && typeof err === 'object' && 'stderr' in err && err.stderr
+      ? String(err.stderr).trim()
+      : err instanceof Error ? err.message : String(err);
+  }
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutSec * 1000) });
+    return { ok: res.status === 200, status: res.status, via: 'fetch' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 0, error: lastErr || msg };
+  }
+}
+
+async function probePublicHealth(tunnelUrl) {
+  const healthUrl = \`\${tunnelUrl}/health\`;
+  let last = { ok: false, status: 0, error: 'no attempt' };
+  for (let attempt = 0; attempt < 6; attempt++) {
+    last = await probeUrlStatus(healthUrl, 5);
+    if (last.ok) return last;
+    if (attempt < 5) await sleepMs(2000);
+  }
+  return last;
+}
+
+function writeBgStatus(payload) {
+  try {
+    ensureDirs();
+    fs.writeFileSync(BG_STATUS_FILE, JSON.stringify(payload), { mode: 0o600 });
+  } catch {}
+}
+
+function readBgStatus() {
+  try {
+    return JSON.parse(fs.readFileSync(BG_STATUS_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function launchBackground(flags) {
+  ensureDirs();
+  const stopped = stopExistingSession();
+  if (stopped) console.log('[fik] Stopped previous session.');
+
+  const method = await detectBackgroundMethod();
+  const scriptPath = fileURLToPath(import.meta.url);
+  const childArgs = [process.execPath, scriptPath, 'start', '--bg-child', '--port', String(flags.port), '--home', flags.home];
+  if (flags.readOnly) childArgs.push('--read-only');
+  if (flags.noShell) childArgs.push('--no-shell');
+  if (flags.noTunnel) childArgs.push('--no-tunnel');
+
+  try { fs.writeFileSync(BG_LOG_FILE, '', { mode: 0o600 }); } catch {}
+  writeBgStatus({ status: 'launching', method, startedAt: Date.now() });
+
+  const shellWrap = 'log="$1"; shift; exec "$@" >"$log" 2>&1';
+  if (method === 'tmux') {
+    await execFileAsync('tmux', ['kill-session', '-t', BG_SESSION_NAME], { timeout: 3000 }).catch(() => {});
+    const p = spawn('tmux', ['new-session', '-d', '-s', BG_SESSION_NAME, '--', 'sh', '-c', shellWrap, '_', BG_LOG_FILE, ...childArgs], {
+      stdio: 'ignore',
+      detached: true,
+    });
+    p.unref();
+  } else if (method === 'screen') {
+    await execFileAsync('screen', ['-S', BG_SESSION_NAME, '-X', 'quit'], { timeout: 3000 }).catch(() => {});
+    const p = spawn('screen', ['-dmS', BG_SESSION_NAME, 'sh', '-c', shellWrap, '_', BG_LOG_FILE, ...childArgs], {
+      stdio: 'ignore',
+      detached: true,
+    });
+    p.unref();
+  } else {
+    const logFd = fs.openSync(BG_LOG_FILE, 'w', 0o600);
+    const cmd = (await hasCommand('nohup')) ? 'nohup' : childArgs[0];
+    const args = cmd === 'nohup' ? childArgs : childArgs.slice(1);
+    const p = spawn(cmd, args, {
+      stdio: ['ignore', logFd, logFd],
+      detached: true,
+    });
+    try { fs.closeSync(logFd); } catch {}
+    p.unref();
+  }
+
+  console.log(\`[fik] Starting in background via \${method}...\`);
+  const deadline = Date.now() + 240000;
+  let lastLineCount = 0;
+  while (Date.now() < deadline) {
+    try {
+      const logLines = fs.readFileSync(BG_LOG_FILE, 'utf8').split(/\\r?\\n/).filter(Boolean);
+      while (lastLineCount < logLines.length) {
+        const line = logLines[lastLineCount++];
+        if (line.startsWith('[fik] ') && !line.startsWith('[fik] Error:')) console.log(line);
+      }
+    } catch {}
+
+    const st = readState();
+    if (st && isProcessAlive(st.serverPid)) {
+      st.backgroundMode = method;
+      st.sessionName = method === 'nohup' ? null : BG_SESSION_NAME;
+      writeState(st);
+      printBanner(st);
+      return;
+    }
+
+    const bg = readBgStatus();
+    if (bg && bg.status === 'error') {
+      throw new Error(bg.error || 'Background start failed. Check ~/.fik/bg.log');
+    }
+    if (bg && bg.pid && !isProcessAlive(bg.pid) && !readState()) {
+      const tail = readLogTail(BG_LOG_FILE);
+      throw new Error(\`Background process exited early.\${tail ? '\\n' + tail : ''}\`);
+    }
+    await sleepMs(200);
+  }
+  const tail = readLogTail(BG_LOG_FILE);
+  throw new Error(\`Timed out waiting for background session.\${tail ? '\\n' + tail : ''}\`);
+}
+
 function printBanner(state) {
   const border = '--------------------------------------------------------------------';
   const mcpConfig = {
@@ -881,12 +1370,15 @@ function printBanner(state) {
   console.log(\`API Key:  \${state.apiKey}\`);
   console.log(\`Header:   Authorization: Bearer \${state.apiKey}\`);
   console.log(\`Mode:     \${state.mode}  |  Root: \${state.home}\`);
+  if (state.backgroundMode) {
+    console.log(\`Session:  background (\${state.backgroundMode}\${state.sessionName ? ': ' + state.sessionName : ''})\`);
+  }
   console.log('');
   console.log('Agent Config (JSON):');
   console.log(JSON.stringify(mcpConfig, null, 2));
   console.log(border);
   console.log('Link expired? Just run \`start fik\` again for a new key & tunnel.');
-  console.log('Stop anytime with: fik stop   |   Check status with: fik status');
+  console.log('Stop: fik stop   |   Status: fik status   |   Check: fik doctor');
   console.log('');
 }
 
@@ -909,10 +1401,19 @@ async function runServeDaemon(flags) {
 }
 
 async function runStart(flags) {
+  if (flags.background && !flags.bgChild) {
+    await launchBackground(flags);
+    return;
+  }
+
   ensureDirs();
-  const stopped = stopExistingSession();
-  if (stopped) {
-    console.log('[fik] Stopped previous session.');
+  if (flags.bgChild) {
+    writeBgStatus({ status: 'starting', pid: process.pid });
+  } else {
+    const stopped = stopExistingSession();
+    if (stopped) {
+      console.log('[fik] Stopped previous session.');
+    }
   }
 
   const apiKey = \`fik_\${crypto.randomBytes(24).toString('base64url')}\`;
@@ -965,6 +1466,7 @@ async function runStart(flags) {
 
   let tunnelUrl = \`http://127.0.0.1:\${serverInfo.port}\`;
   let tunnelPid = null;
+  let publicHealth = 'local-only';
   if (!flags.noTunnel) {
     try {
       const cloudflaredBin = await resolveCloudflared();
@@ -972,19 +1474,32 @@ async function runStart(flags) {
       const tunnel = await startTunnel(cloudflaredBin, serverInfo.port);
       tunnelUrl = tunnel.tunnelUrl;
       tunnelPid = tunnel.tunnelPid;
+      const check = await probePublicHealth(tunnelUrl);
+      if (check.ok) {
+        publicHealth = 'ok';
+        console.log(\`[fik] Public health check: OK (HTTP \${check.status})\`);
+      } else {
+        publicHealth = 'unreachable';
+        console.log(\`[fik] Warning: Public health check failed for \${tunnelUrl}/health (\${check.status ? 'HTTP ' + check.status : check.error}). Tunnel may still be propagating or outbound HTTPS may be blocked. Run "fik doctor" to inspect.\`);
+      }
     } catch (err) {
       killPid(serverInfo.pid);
       throw err;
     }
   }
 
+  const prevBg = flags.bgChild ? readBgStatus() : null;
   const state = {
     version: VERSION,
     serverPid: serverInfo.pid,
     tunnelPid,
+    workerPid: flags.bgChild ? process.pid : null,
+    backgroundMode: prevBg && prevBg.method ? prevBg.method : null,
+    sessionName: prevBg && prevBg.method && prevBg.method !== 'nohup' ? BG_SESSION_NAME : null,
     port: serverInfo.port,
     home: flags.home,
     mode,
+    publicHealth,
     tunnelUrl,
     mcpUrl: \`\${tunnelUrl}/mcp\`,
     apiUrl: \`\${tunnelUrl}/api/v1\`,
@@ -992,7 +1507,112 @@ async function runStart(flags) {
     startedAt: new Date().toISOString(),
   };
   writeState(state);
+  if (flags.bgChild) {
+    writeBgStatus({ status: 'running', pid: process.pid, method: state.backgroundMode });
+    await runKeepaliveLoop(serverInfo.port, true);
+    return;
+  }
   printBanner(state);
+  if (flags.keepalive) {
+    await runKeepaliveLoop(serverInfo.port, false);
+  }
+}
+
+async function runKeepaliveLoop(port, silent = false) {
+  let stopped = false;
+  let timer = null;
+  let wake = null;
+  const stop = () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    if (wake) wake();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  while (!stopped) {
+    await new Promise((resolve) => {
+      wake = resolve;
+      timer = setTimeout(resolve, 60000);
+    });
+    if (stopped) break;
+    try {
+      await fetch(\`http://127.0.0.1:\${port}/health\`, { signal: AbortSignal.timeout(5000) });
+    } catch {
+      // Silent keepalive — ignore transient errors
+    }
+    if (!silent) {
+      try {
+        process.stdout.write('\\0');
+      } catch {
+        break;
+      }
+    }
+  }
+}
+
+async function runDoctor() {
+  console.log(\`fik doctor (v\${VERSION}, node \${process.version}, \${os.platform()}/\${os.arch()})\`);
+  console.log('');
+
+  const localBin = path.join(os.homedir(), '.local', 'bin');
+  const inPath = (process.env.PATH || '').split(path.delimiter).includes(localBin);
+  console.log(\`[\${inPath ? 'OK' : 'WARN'}] ~/.local/bin in PATH: \${inPath ? 'yes' : 'no (add export PATH="$HOME/.local/bin:$PATH")'}\`);
+
+  const testUrl = '${FIK_RAW_BASE}/install.sh';
+  if (await hasCommand('curl')) {
+    const v4 = await probeUrlStatus(testUrl, 8);
+    console.log(\`[\${v4.ok ? 'OK' : 'FAIL'}] GitHub reachability (curl -4): \${v4.ok ? 'HTTP ' + v4.status : v4.error || 'HTTP ' + v4.status}\`);
+    try {
+      const { stdout } = await execFileAsync('curl', ['-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '5', '--max-time', '8', testUrl], { timeout: 10000 });
+      console.log(\`[\${stdout.trim() === '200' ? 'OK' : 'WARN'}] GitHub reachability (default curl): HTTP \${stdout.trim()}\`);
+    } catch (err) {
+      console.log(\`[WARN] GitHub reachability (default curl): failed (use curl -4)\`);
+    }
+  } else {
+    console.log('[WARN] curl not found');
+  }
+
+  let cfFound = '';
+  for (const bin of ['cloudflared', path.join(BIN_DIR, 'cloudflared'), path.join(localBin, 'cloudflared'), '/usr/local/bin/cloudflared']) {
+    try {
+      const { stdout } = await execFileAsync(bin, ['--version'], { timeout: 4000 });
+      cfFound = \`\${bin} (\${stdout.trim().split(/\\r?\\n/)[0]})\`;
+      break;
+    } catch {}
+  }
+  console.log(\`[\${cfFound ? 'OK' : 'WARN'}] cloudflared: \${cfFound || 'not installed yet (downloads on start fik)'}\`);
+
+  const bgTools = [];
+  for (const tool of ['tmux', 'screen', 'nohup']) {
+    if (await hasCommand(tool)) bgTools.push(tool);
+  }
+  console.log(\`[\${bgTools.length ? 'OK' : 'WARN'}] Background tools: \${bgTools.length ? bgTools.join(', ') : 'none'}\`);
+
+  const hasUapi = fs.existsSync('/usr/bin/uapi') || (await hasCommand('uapi'));
+  console.log(\`[\${hasUapi ? 'OK' : 'INFO'}] cPanel uapi: \${hasUapi ? 'available' : 'not found (non-cPanel host)'}\`);
+
+  const state = readState();
+  if (!state) {
+    console.log('[INFO] Active session: none');
+    return;
+  }
+  const srvLive = isProcessAlive(state.serverPid);
+  const tunLive = state.tunnelPid ? isProcessAlive(state.tunnelPid) : false;
+  console.log(\`[\${srvLive ? 'OK' : 'FAIL'}] Local server PID \${state.serverPid}: \${srvLive ? 'running' : 'stopped'}\`);
+  if (state.tunnelPid) {
+    console.log(\`[\${tunLive ? 'OK' : 'FAIL'}] Tunnel PID \${state.tunnelPid}: \${tunLive ? 'running' : 'stopped'}\`);
+  }
+  if (state.backgroundMode) {
+    console.log(\`[INFO] Background mode: \${state.backgroundMode}\${state.sessionName ? ' (' + state.sessionName + ')' : ''}\`);
+  }
+  if (srvLive) {
+    const localCheck = await probeUrlStatus(\`http://127.0.0.1:\${state.port}/health\`, 4);
+    console.log(\`[\${localCheck.ok ? 'OK' : 'FAIL'}] Local /health: \${localCheck.ok ? 'HTTP 200' : localCheck.error || 'HTTP ' + localCheck.status}\`);
+  }
+  if (state.tunnelUrl && state.tunnelUrl.startsWith('https://')) {
+    const pubCheck = await probeUrlStatus(\`\${state.tunnelUrl}/health\`, 6);
+    console.log(\`[\${pubCheck.ok ? 'OK' : 'FAIL'}] Public /health: \${pubCheck.ok ? 'HTTP 200' : pubCheck.error || 'HTTP ' + pubCheck.status}\`);
+  }
 }
 
 function printHelp() {
@@ -1005,16 +1625,19 @@ Usage:
   fik restart [options]   Rotate API key and open a fresh tunnel
   fik stop                Stop running server and tunnel
   fik status [--show-key] Check active tunnel status
+  fik doctor              Diagnose host connectivity, cloudflared, and session health
   uninstall fik           Stop fik and remove CLI files and state
   fik uninstall           Same as "uninstall fik"
   fik version             Print version
 
 Options:
-  --read-only             Only allow host_info, fs_list, and fs_read
+  --read-only             Only allow read-only host and file tools
   --no-shell              Allow files & cPanel UAPI, disable shell_exec
   --port <number>         Bind local server to a specific port on 127.0.0.1
   --home <dir>            Confine file operations to <dir> (default: $HOME)
   --no-tunnel             Run local API + MCP server without Cloudflare Tunnel
+  --keepalive             Silent no-log ping every 60s to keep terminal alive
+  --background, --bg      Detach session using tmux, screen, or nohup
 \`);
 }
 
@@ -1080,6 +1703,10 @@ async function main() {
     runUninstall();
     return;
   }
+  if (command === 'doctor') {
+    await runDoctor();
+    return;
+  }
   if (command === 'status') {
     const state = readState();
     if (!state || !isProcessAlive(state.serverPid)) {
@@ -1092,6 +1719,9 @@ async function main() {
     console.log(\`      MCP URL: \${state.mcpUrl}\`);
     console.log(\`      API URL: \${state.apiUrl}\`);
     console.log(\`      Tunnel:  \${tunnelLive ? 'active' : state.tunnelPid ? 'down (run "start fik" to renew)' : 'local-only'}\`);
+    if (state.backgroundMode) {
+      console.log(\`      Session: background (\${state.backgroundMode}\${state.sessionName ? ': ' + state.sessionName : ''})\`);
+    }
     console.log(\`      Started: \${state.startedAt}\`);
     if (flags.showKey) {
       console.log(\`      API Key: \${state.apiKey}\`);
@@ -1100,7 +1730,14 @@ async function main() {
     }
     return;
   }
-  await runStart(flags);
+  try {
+    await runStart(flags);
+  } catch (err) {
+    if (flags.bgChild) {
+      writeBgStatus({ status: 'error', pid: process.pid, error: err instanceof Error ? err.message : String(err) });
+    }
+    throw err;
+  }
 }
 
 main().catch((err) => {
@@ -1170,10 +1807,10 @@ download_file() {
   local dest="$2"
   local err=""
   if command -v curl >/dev/null 2>&1; then
-    if curl -fsSL --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+    if curl -4 -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
       return 0
     fi
-    if curl -4 -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+    if curl -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
       return 0
     fi
     err="curl failed for $url"
@@ -1196,8 +1833,8 @@ try_download_file() {
   local url="$1"
   local dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
     curl -4 -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
+    curl -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
     return 1
   elif command -v wget >/dev/null 2>&1; then
     wget -q --timeout=10 --tries=1 -O "$dest" "$url" </dev/null 2>/dev/null

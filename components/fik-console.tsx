@@ -15,6 +15,7 @@ import { QuickstartSection } from './quickstart-section';
 import { ToolsSection } from './tools-section';
 import { SourceSection } from './source-section';
 import { TesterSection } from './tester-section';
+import { TroubleshootingSection } from './troubleshooting-section';
 
 interface FikConsoleProps {
   cliScript: string;
@@ -31,6 +32,8 @@ interface FikConsoleProps {
 const DEFAULT_FLAGS: FikFlags = {
   readOnly: false,
   noShell: false,
+  keepalive: false,
+  background: false,
   port: '',
   home: '',
 };
@@ -104,6 +107,12 @@ export function FikConsole({
                 Live Test
               </a>
               <a
+                href="#troubleshooting"
+                className="whitespace-nowrap shrink-0 hover:text-slate-900 hover:underline underline-offset-4 transition-colors"
+              >
+                Troubleshooting
+              </a>
+              <a
                 href={FIK_REPO_URL}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -147,6 +156,7 @@ export function FikConsole({
             uninstallShimScript={uninstallShimScript}
           />
           <TesterSection flags={flags} />
+          <TroubleshootingSection />
         </motion.main>
 
         <footer className="border-t border-slate-200 bg-white">

@@ -6,6 +6,7 @@
 require 'digest'
 require 'fileutils'
 require 'json'
+require 'net/http'
 require 'open3'
 require 'openssl'
 require 'rbconfig'
@@ -24,9 +25,14 @@ STATE_FILE = File.join(FIK_DIR, 'state.json')
 LOG_FILE = File.join(FIK_DIR, 'fik.log')
 SERVER_LOG_FILE = File.join(FIK_DIR, 'server.log')
 TUNNEL_LOG_FILE = File.join(FIK_DIR, 'tunnel.log')
+BG_LOG_FILE = File.join(FIK_DIR, 'bg.log')
+BG_STATUS_FILE = File.join(FIK_DIR, 'bg-status.json')
+BG_SESSION_NAME = 'fik-session'
 MAX_BODY_BYTES = 1024 * 1024
 MAX_READ_BYTES = 512 * 1024
 MAX_SHELL_OUTPUT = 128 * 1024
+MAX_SEARCH_FILES = 2000
+SKIP_SEARCH_DIRS = %w[node_modules .git .hg .svn].freeze
 
 def ensure_dirs
   FileUtils.mkdir_p(FIK_DIR, mode: 0o700)
@@ -67,14 +73,33 @@ rescue Errno::ESRCH, Errno::EPERM
   nil
 end
 
+def stop_background_session(state)
+  mode = state['backgroundMode']
+  return unless mode
+
+  session = (state['sessionName'] || BG_SESSION_NAME).to_s
+  if mode == 'tmux'
+    pid = spawn('tmux', 'kill-session', '-t', session, in: '/dev/null', out: '/dev/null', err: '/dev/null')
+    Process.detach(pid)
+  elsif mode == 'screen'
+    pid = spawn('screen', '-S', session, '-X', 'quit', in: '/dev/null', out: '/dev/null', err: '/dev/null')
+    Process.detach(pid)
+  end
+rescue StandardError
+  nil
+end
+
 def stop_existing_session
   state = read_state
   return false unless state
 
-  had_live = process_alive?(state['tunnelPid']) || process_alive?(state['serverPid'])
+  had_live = process_alive?(state['tunnelPid']) || process_alive?(state['serverPid']) || process_alive?(state['workerPid'])
+  kill_pid(state['workerPid'])
   kill_pid(state['tunnelPid'])
   kill_pid(state['serverPid'])
+  stop_background_session(state)
   File.delete(STATE_FILE) if File.exist?(STATE_FILE)
+  File.delete(BG_STATUS_FILE) if File.exist?(BG_STATUS_FILE)
   had_live
 end
 
@@ -132,8 +157,16 @@ def tool_definitions(config)
   tools = [
     { name: 'host_info', description: 'Return OS, hostname, Ruby version, root directory, disk usage, and active permission mode.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+    { name: 'log_tail', description: 'Read the last N lines (default 50, max 500) of a confined file or shortcut (fik, tunnel, server).',
+      inputSchema: { type: 'object', properties: { path: { type: 'string' }, lines: { type: 'number' } }, additionalProperties: false } },
+    { name: 'proc_list', description: 'List running processes owned by the current host user (ps -u).',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+    { name: 'cron_list', description: 'List crontab entries for the current host user (crontab -l).',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
     { name: 'fs_list', description: 'List files and directories inside the confined host root.',
       inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Relative path from host root (defaults to ".")' } }, additionalProperties: false } },
+    { name: 'fs_search', description: 'Search filenames and optional text content inside the confined host root.',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' }, path: { type: 'string' }, content: { type: 'boolean' }, maxResults: { type: 'number' } }, required: ['query'], additionalProperties: false } },
     { name: 'fs_read', description: 'Read a UTF-8 file inside the confined host root (capped at 512 KB).',
       inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Relative file path from host root' } }, required: ['path'], additionalProperties: false } }
   ]
@@ -142,6 +175,8 @@ def tool_definitions(config)
     tools.concat([
       { name: 'fs_write', description: 'Create or overwrite a UTF-8 file inside the confined host root.',
         inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: %w[path content], additionalProperties: false } },
+      { name: 'fs_patch', description: 'Apply an exact find-and-replace edit in a confined UTF-8 file.',
+        inputSchema: { type: 'object', properties: { path: { type: 'string' }, search: { type: 'string' }, replace: { type: 'string' }, replaceAll: { type: 'boolean' } }, required: %w[path search replace], additionalProperties: false } },
       { name: 'fs_delete', description: 'Delete a file or directory inside the confined host root.',
         inputSchema: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean' } }, required: ['path'], additionalProperties: false } },
       { name: 'cpanel_uapi', description: 'Invoke cPanel UAPI directly (domains, SSL, databases, email, cron).',
@@ -213,6 +248,146 @@ def run_fs_write(config, rel_path, content)
   FileUtils.mkdir_p(File.dirname(target))
   File.binwrite(target, content)
   { ok: true, path: relative_to(real_root, target), bytesWritten: content.bytesize }
+end
+
+def run_fs_search(config, query, rel_path = '.', search_content = false, max_results = 50)
+  raise 'Missing required "query" string.' unless query.is_a?(String) && !query.strip.empty?
+
+  needle = query.downcase
+  limit = [[max_results.to_i, 1].max, 200].min
+  limit = 50 if max_results.nil? || max_results.to_s.strip.empty?
+  real_root, target = resolve_confined_path(config[:home], rel_path || '.')
+  raise 'Search target path is not a directory.' unless File.directory?(target)
+
+  matches = []
+  scanned = 0
+  truncated = false
+  stack = [target]
+  while !stack.empty? && matches.length < limit && scanned < MAX_SEARCH_FILES
+    dir = stack.pop
+    entries = begin
+      Dir.children(dir).sort
+    rescue StandardError
+      next
+    end
+    entries.each do |name|
+      if matches.length >= limit || scanned >= MAX_SEARCH_FILES
+        truncated = true
+        break
+      end
+      full = File.join(dir, name)
+      next if File.symlink?(full)
+
+      if File.directory?(full)
+        stack << full unless SKIP_SEARCH_DIRS.include?(name)
+        next
+      end
+      next unless File.file?(full)
+
+      scanned += 1
+      name_hit = name.downcase.include?(needle)
+      content_hit = nil
+      if search_content
+        begin
+          if File.size(full) <= MAX_READ_BYTES
+            raw = File.binread(full)
+            unless raw[0, 1024].to_s.include?("\0")
+              raw.force_encoding('UTF-8').scrub.each_line.with_index(1) do |line, idx|
+                if line.downcase.include?(needle)
+                  content_hit = { line: idx, snippet: line.chomp[0, 200] }
+                  break
+                end
+              end
+            end
+          end
+        rescue StandardError
+          nil
+        end
+      end
+      next unless name_hit || content_hit
+
+      item = { path: relative_to(real_root, full), matchType: (name_hit && content_hit) ? 'both' : (name_hit ? 'name' : 'content') }
+      item.merge!(content_hit) if content_hit
+      matches << item
+    end
+  end
+  truncated = true if !stack.empty? && scanned >= MAX_SEARCH_FILES
+  { query: query, path: relative_to(real_root, target), contentSearch: search_content == true, matches: matches, scanned: scanned, truncated: truncated }
+end
+
+def run_fs_patch(config, rel_path, search, replace, replace_all = false)
+  raise 'Server is running in --read-only mode.' if config[:read_only]
+  raise 'Missing required "path" string.' unless rel_path.is_a?(String) && !rel_path.strip.empty?
+  raise 'Missing required non-empty "search" string.' unless search.is_a?(String) && !search.empty?
+  raise 'Missing required "replace" string.' unless replace.is_a?(String)
+
+  real_root, target = resolve_confined_path(config[:home], rel_path)
+  raise 'Target path is not a regular file.' unless File.file?(target)
+  raise 'File exceeds 1 MB patch limit.' if File.size(target) > MAX_BODY_BYTES
+
+  original = File.read(target, encoding: 'UTF-8')
+  count = original.scan(search).length
+  raise 'Search text was not found in target file.' if count.zero?
+  raise "Search text matched #{count} times. Provide more context or pass replaceAll: true." if count > 1 && !replace_all
+
+  updated = replace_all ? original.gsub(search) { replace } : original.sub(search) { replace }
+  raise 'Patched file exceeds 1 MB size limit.' if updated.bytesize > MAX_BODY_BYTES
+
+  File.binwrite(target, updated)
+  { ok: true, path: relative_to(real_root, target), replacements: replace_all ? count : 1 }
+end
+
+def run_log_tail(config, source_path = 'tunnel', lines = 50)
+  count = [[lines.to_i, 1].max, 500].min
+  count = 50 if lines.nil? || lines.to_s.strip.empty?
+  shortcuts = { 'fik' => LOG_FILE, 'tunnel' => TUNNEL_LOG_FILE, 'server' => SERVER_LOG_FILE }
+  key = source_path.is_a?(String) && !source_path.strip.empty? ? source_path.strip : 'tunnel'
+  if shortcuts.key?(key)
+    target = shortcuts[key]
+    label = key
+    return { source: label, lines: count, exists: false, content: '' } unless File.exist?(target)
+  else
+    real_root, target = resolve_confined_path(config[:home], key)
+    label = relative_to(real_root, target)
+    raise 'Target path is not a regular file.' unless File.file?(target)
+  end
+  size = File.size(target)
+  start = [0, size - 256 * 1024].max
+  chunk = File.open(target, 'rb') do |f|
+    f.seek(start)
+    f.read
+  end.to_s
+  all_lines = chunk.force_encoding('UTF-8').scrub.lines.map(&:chomp)
+  { source: label, lines: count, exists: true, content: all_lines.last(count).join("\n") }
+end
+
+def run_proc_list
+  user = ENV['USER'].to_s
+  user = Etc.getpwuid(Process.uid).name if user.empty? && defined?(Etc)
+  argv = user.empty? ? ['ps', '-o', 'pid=,pcpu=,pmem=,args='] : ['ps', '-u', user, '-o', 'pid=,pcpu=,pmem=,args=']
+  stdout, = Open3.capture2(*argv)
+  processes = stdout.lines.map(&:strip).reject(&:empty?).first(200).map do |line|
+    if (m = line.match(/\A(\d+)\s+(\S+)\s+(\S+)\s+(.*)\z/))
+      { pid: m[1].to_i, cpu: m[2], mem: m[3], command: m[4][0, 300] }
+    else
+      { pid: nil, cpu: '', mem: '', command: line[0, 300] }
+    end
+  end
+  { user: user.empty? ? 'current' : user, count: processes.length, processes: processes }
+rescue StandardError
+  { user: 'current', count: 0, processes: [] }
+end
+
+def run_cron_list
+  return { entries: [], note: 'crontab command is not available on this host.' } unless which('crontab')
+
+  stdout, stderr, status = Open3.capture3('crontab', '-l')
+  unless status.success?
+    return { entries: [], note: 'No crontab configured for this user.' } if stderr.match?(/no crontab/i)
+
+    raise(stderr.strip.empty? ? 'crontab failed' : stderr.strip)
+  end
+  { entries: stdout.lines.map(&:rstrip).reject { |l| l.strip.empty? }, note: nil }
 end
 
 def run_fs_delete(config, rel_path, recursive = false)
@@ -288,9 +463,14 @@ end
 def execute_tool(config, name, args)
   case name
   when 'host_info' then run_host_info(config)
+  when 'log_tail' then run_log_tail(config, args['path'] || 'tunnel', args['lines'] || 50)
+  when 'proc_list' then run_proc_list
+  when 'cron_list' then run_cron_list
   when 'fs_list' then run_fs_list(config, args['path'] || '.')
+  when 'fs_search' then run_fs_search(config, args['query'], args['path'] || '.', args['content'] == true, args['maxResults'] || 50)
   when 'fs_read' then run_fs_read(config, args['path'])
   when 'fs_write' then run_fs_write(config, args['path'], args['content'])
+  when 'fs_patch' then run_fs_patch(config, args['path'], args['search'], args['replace'], args['replaceAll'] == true)
   when 'fs_delete' then run_fs_delete(config, args['path'], args['recursive'] == true)
   when 'cpanel_uapi' then run_cpanel_uapi(config, args['module'], args['func'], args['args'])
   when 'shell_exec' then run_shell_exec(config, args['command'], args['cwd'] || '.', args['timeoutMs'] || 30_000)
@@ -357,7 +537,8 @@ end
 def download_binary(url, dest)
   errors = []
   [
-    ['curl', '-fL', '--show-error', '--connect-timeout', '20', '--retry', '2', url, '-o', dest],
+    ['curl', '-4', '-fL', '--show-error', '--connect-timeout', '15', '--retry', '2', url, '-o', dest],
+    ['curl', '-fL', '--show-error', '--connect-timeout', '15', '--retry', '1', url, '-o', dest],
     ['wget', '-q', '--timeout=20', '--tries=2', '-O', dest, url]
   ].each do |cmd|
     next unless which(cmd[0])
@@ -365,7 +546,7 @@ def download_binary(url, dest)
     _, stderr, status = Open3.capture3(*cmd)
     return if status.success?
 
-    errors << "#{cmd[0]}: #{stderr.strip}"
+    errors << "#{cmd[0]}#{cmd.include?('-4') ? ' -4' : ''}: #{stderr.strip}"
     File.delete(dest) if File.exist?(dest)
   end
   raise "Failed to download cloudflared.\n" + errors.map { |e| "  - #{e}" }.join("\n") +
@@ -467,6 +648,120 @@ def start_tunnel(cf_bin, local_port)
   raise "Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log#{tail.empty? ? '' : "\n#{tail}"}"
 end
 
+def probe_url_status(url, timeout_sec = 6)
+  last_err = ''
+  if which('curl')
+    stdout, stderr, = Open3.capture3('curl', '-4', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '4', '--max-time', timeout_sec.to_s, url)
+    code_str = stdout.to_s.strip
+    return { ok: code_str == '200', status: code_str.to_i, via: 'curl -4' } if code_str.match?(/\A\d+\z/) && code_str.to_i.positive?
+
+    last_err = stderr.to_s.strip
+  end
+  uri = URI(url)
+  http = Net::HTTP.new(uri.host, uri.port)
+  http.use_ssl = uri.scheme == 'https'
+  http.open_timeout = 4
+  http.read_timeout = timeout_sec
+  resp = http.get(uri.request_uri)
+  code = resp.code.to_i
+  { ok: code == 200, status: code, via: 'net/http' }
+rescue StandardError => e
+  { ok: false, status: 0, error: last_err.empty? ? e.message : last_err }
+end
+
+def probe_public_health(tunnel_url)
+  last = { ok: false, status: 0, error: 'no attempt' }
+  6.times do |i|
+    last = probe_url_status("#{tunnel_url}/health", 5)
+    return last if last[:ok]
+
+    sleep 2 if i < 5
+  end
+  last
+end
+
+def write_bg_status(payload)
+  ensure_dirs
+  File.write(BG_STATUS_FILE, JSON.generate(payload))
+  File.chmod(0o600, BG_STATUS_FILE)
+rescue StandardError
+  nil
+end
+
+def read_bg_status
+  JSON.parse(File.read(BG_STATUS_FILE))
+rescue StandardError
+  nil
+end
+
+def detect_background_method
+  return 'tmux' if which('tmux')
+  return 'screen' if which('screen')
+
+  'nohup'
+end
+
+def launch_background(flags)
+  ensure_dirs
+  puts '[fik] Stopped previous session.' if stop_existing_session
+  method = detect_background_method
+  child_args = [RbConfig.ruby, File.expand_path(__FILE__), 'start', '--bg-child', '--port', flags[:port].to_s, '--home', flags[:home]]
+  child_args << '--read-only' if flags[:read_only]
+  child_args << '--no-shell' if flags[:no_shell]
+  child_args << '--no-tunnel' if flags[:no_tunnel]
+
+  File.open(BG_LOG_FILE, 'w') { |f| f.chmod(0o600) }
+  write_bg_status(status: 'launching', method: method, startedAt: Time.now.to_f)
+  shell_wrap = 'log="$1"; shift; exec "$@" >"$log" 2>&1'
+
+  if method == 'tmux'
+    system('tmux', 'kill-session', '-t', BG_SESSION_NAME, out: '/dev/null', err: '/dev/null')
+    pid = spawn('tmux', 'new-session', '-d', '-s', BG_SESSION_NAME, '--', 'sh', '-c', shell_wrap, '_', BG_LOG_FILE, *child_args,
+                in: '/dev/null', out: '/dev/null', err: '/dev/null', pgroup: true)
+    Process.detach(pid)
+  elsif method == 'screen'
+    system('screen', '-S', BG_SESSION_NAME, '-X', 'quit', out: '/dev/null', err: '/dev/null')
+    pid = spawn('screen', '-dmS', BG_SESSION_NAME, 'sh', '-c', shell_wrap, '_', BG_LOG_FILE, *child_args,
+                in: '/dev/null', out: '/dev/null', err: '/dev/null', pgroup: true)
+    Process.detach(pid)
+  else
+    cmd = which('nohup') ? ['nohup', *child_args] : child_args
+    pid = spawn(*cmd, in: '/dev/null', out: [BG_LOG_FILE, 'w'], err: %i[child out], pgroup: true)
+    Process.detach(pid)
+  end
+
+  puts "[fik] Starting in background via #{method}..."
+  deadline = Time.now + 240
+  last_count = 0
+  while Time.now < deadline
+    if File.exist?(BG_LOG_FILE)
+      lines = File.read(BG_LOG_FILE).lines.map(&:chomp).reject(&:empty?)
+      while last_count < lines.length
+        line = lines[last_count]
+        last_count += 1
+        puts line if line.start_with?('[fik] ') && !line.start_with?('[fik] Error:')
+      end
+    end
+    st = read_state
+    if st && process_alive?(st['serverPid'])
+      st['backgroundMode'] = method
+      st['sessionName'] = method == 'nohup' ? nil : BG_SESSION_NAME
+      write_state(st)
+      print_banner(st)
+      return
+    end
+    bg = read_bg_status
+    raise(bg['error'] || 'Background start failed. Check ~/.fik/bg.log') if bg && bg['status'] == 'error'
+    if bg && bg['pid'] && !process_alive?(bg['pid']) && read_state.nil?
+      tail = read_log_tail(BG_LOG_FILE)
+      raise "Background process exited early.#{tail.empty? ? '' : "\n#{tail}"}"
+    end
+    sleep 0.2
+  end
+  tail = read_log_tail(BG_LOG_FILE)
+  raise "Timed out waiting for background session.#{tail.empty? ? '' : "\n#{tail}"}"
+end
+
 def print_banner(state)
   border = '-' * 68
   cfg = {
@@ -487,27 +782,34 @@ def print_banner(state)
   puts "API Key:  #{state['apiKey']}"
   puts "Header:   Authorization: Bearer #{state['apiKey']}"
   puts "Mode:     #{state['mode']}  |  Root: #{state['home']}"
+  if state['backgroundMode']
+    sess = state['sessionName'] ? ": #{state['sessionName']}" : ''
+    puts "Session:  background (#{state['backgroundMode']}#{sess})"
+  end
   puts ''
   puts 'Agent Config (JSON):'
   puts JSON.pretty_generate(cfg)
   puts border
   puts 'Link expired? Just run `start fik` again for a new key & tunnel.'
-  puts 'Stop anytime with: fik stop   |   Check status with: fik status'
+  puts 'Stop: fik stop   |   Status: fik status   |   Check: fik doctor'
   puts ''
 end
 
 def parse_args(argv)
   command = 'start'
-  flags = { read_only: false, no_shell: false, no_tunnel: false, show_key: false, port: 0, home: Dir.home, key: '' }
+  flags = { read_only: false, no_shell: false, no_tunnel: false, keepalive: false, background: false, bg_child: false, show_key: false, port: 0, home: Dir.home, key: '' }
   i = 0
   while i < argv.length
     tok = argv[i]
     case tok
-    when 'start', 'stop', 'status', 'restart', 'uninstall', 'help', 'serve', 'version' then command = tok
+    when 'start', 'stop', 'status', 'restart', 'doctor', 'uninstall', 'help', 'serve', 'version' then command = tok
     when 'fik' then nil
     when '--read-only' then flags[:read_only] = true
     when '--no-shell' then flags[:no_shell] = true
     when '--no-tunnel' then flags[:no_tunnel] = true
+    when '--keepalive' then flags[:keepalive] = true
+    when '--background', '--bg' then flags[:background] = true
+    when '--bg-child' then flags[:bg_child] = true
     when '--show-key' then flags[:show_key] = true
     when '--port'
       i += 1
@@ -561,11 +863,20 @@ def run_serve(flags)
           send_json(res, 200, reply)
         end
       when ['GET', '/api/v1/host/info'] then send_json(res, 200, run_host_info(config))
+      when ['GET', '/api/v1/logs/tail'] then send_json(res, 200, run_log_tail(config, req.query['path'] || 'tunnel', req.query['lines'] || 50))
+      when ['GET', '/api/v1/proc/list'] then send_json(res, 200, run_proc_list)
+      when ['GET', '/api/v1/cron/list'] then send_json(res, 200, run_cron_list)
       when ['GET', '/api/v1/fs/list'] then send_json(res, 200, run_fs_list(config, req.query['path'] || '.'))
+      when ['GET', '/api/v1/fs/search']
+        content_flag = %w[true 1].include?(req.query['content'].to_s.downcase)
+        send_json(res, 200, run_fs_search(config, req.query['query'].to_s, req.query['path'] || '.', content_flag, req.query['maxResults'] || 50))
       when ['GET', '/api/v1/fs/read'] then send_json(res, 200, run_fs_read(config, req.query['path']))
       when ['POST', '/api/v1/fs/write']
         body = read_json_body(req)
         send_json(res, 200, run_fs_write(config, body['path'], body['content']))
+      when ['POST', '/api/v1/fs/patch']
+        body = read_json_body(req)
+        send_json(res, 200, run_fs_patch(config, body['path'], body['search'], body['replace'], body['replaceAll'] == true))
       when ['DELETE', '/api/v1/fs/delete']
         body = read_json_body(req)
         send_json(res, 200, run_fs_delete(config, body['path'] || req.query['path'], body['recursive'] == true))
@@ -592,8 +903,14 @@ def run_serve(flags)
 end
 
 def run_start(flags)
+  return launch_background(flags) if flags[:background] && !flags[:bg_child]
+
   ensure_dirs
-  puts '[fik] Stopped previous session.' if stop_existing_session
+  if flags[:bg_child]
+    write_bg_status(status: 'starting', pid: Process.pid)
+  elsif stop_existing_session
+    puts '[fik] Stopped previous session.'
+  end
 
   api_key = "fik_#{SecureRandom.urlsafe_base64(24)}"
   mode = flags[:read_only] ? 'read-only' : (flags[:no_shell] ? 'no-shell' : 'full')
@@ -627,25 +944,41 @@ def run_start(flags)
 
   tunnel_url = "http://127.0.0.1:#{info['port']}"
   tunnel_pid = nil
+  public_health = 'local-only'
   unless flags[:no_tunnel]
     begin
       cf_bin = resolve_cloudflared
       puts '[fik] Opening temporary Cloudflare quick tunnel...'
       tunnel_url, tunnel_pid = start_tunnel(cf_bin, info['port'])
+      check = probe_public_health(tunnel_url)
+      if check[:ok]
+        public_health = 'ok'
+        puts "[fik] Public health check: OK (HTTP #{check[:status]})"
+      else
+        public_health = 'unreachable'
+        detail = check[:status].to_i.positive? ? "HTTP #{check[:status]}" : (check[:error] || 'unreachable')
+        puts "[fik] Warning: Public health check failed for #{tunnel_url}/health (#{detail}). Tunnel may still be propagating or outbound HTTPS may be blocked. Run \"fik doctor\" to inspect."
+      end
     rescue StandardError
       kill_pid(info['pid'])
       raise
     end
   end
 
+  prev_bg = flags[:bg_child] ? read_bg_status : nil
+  bg_method = prev_bg && prev_bg['method']
   state = {
     'version' => VERSION,
     'runtime' => 'ruby',
     'serverPid' => info['pid'],
     'tunnelPid' => tunnel_pid,
+    'workerPid' => flags[:bg_child] ? Process.pid : nil,
+    'backgroundMode' => bg_method,
+    'sessionName' => (bg_method && bg_method != 'nohup') ? BG_SESSION_NAME : nil,
     'port' => info['port'],
     'home' => flags[:home],
     'mode' => mode,
+    'publicHealth' => public_health,
     'tunnelUrl' => tunnel_url,
     'mcpUrl' => "#{tunnel_url}/mcp",
     'apiUrl' => "#{tunnel_url}/api/v1",
@@ -653,7 +986,99 @@ def run_start(flags)
     'startedAt' => Time.now.utc.iso8601
   }
   write_state(state)
+  if flags[:bg_child]
+    write_bg_status(status: 'running', pid: Process.pid, method: bg_method)
+    run_keepalive_loop(info['port'], true)
+    return
+  end
   print_banner(state)
+  $stdout.flush
+  run_keepalive_loop(info['port'], false) if flags[:keepalive]
+end
+
+def run_keepalive_loop(port, silent = false)
+  stopped = false
+  trap('INT') { stopped = true }
+  trap('TERM') { stopped = true }
+  until stopped
+    60.times do
+      return if stopped
+
+      sleep 1
+    end
+    begin
+      Net::HTTP.get_response(URI("http://127.0.0.1:#{port}/health"))
+    rescue StandardError
+      nil
+    end
+    next if silent
+
+    begin
+      $stdout.write("\0")
+      $stdout.flush
+    rescue StandardError
+      return
+    end
+  end
+end
+
+def run_doctor
+  puts "fik doctor (v#{VERSION}, ruby #{RUBY_VERSION}, #{RbConfig::CONFIG['host_os']}/#{RbConfig::CONFIG['host_cpu']})"
+  puts ''
+  local_bin = File.join(Dir.home, '.local', 'bin')
+  in_path = ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).include?(local_bin)
+  puts "[#{in_path ? 'OK' : 'WARN'}] ~/.local/bin in PATH: #{in_path ? 'yes' : 'no (add export PATH="$HOME/.local/bin:$PATH")'}"
+
+  test_url = 'https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh'
+  if which('curl')
+    v4 = probe_url_status(test_url, 8)
+    puts "[#{v4[:ok] ? 'OK' : 'FAIL'}] GitHub reachability (curl -4): #{v4[:ok] ? "HTTP #{v4[:status]}" : (v4[:error] || "HTTP #{v4[:status]}")}"
+    out, = Open3.capture3('curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '5', '--max-time', '8', test_url)
+    code = out.to_s.strip
+    puts "[#{code == '200' ? 'OK' : 'WARN'}] GitHub reachability (default curl): HTTP #{code.empty? ? 'failed' : code}"
+  else
+    puts '[WARN] curl not found'
+  end
+
+  cf_found = nil
+  ['cloudflared', File.join(BIN_DIR, 'cloudflared'), File.join(local_bin, 'cloudflared'), '/usr/local/bin/cloudflared'].each do |bin|
+    out, err, st = Open3.capture3(bin, '--version')
+    if st.success?
+      cf_found = "#{bin} (#{(out + err).lines.first.to_s.strip})"
+      break
+    end
+  rescue StandardError
+    nil
+  end
+  puts "[#{cf_found ? 'OK' : 'WARN'}] cloudflared: #{cf_found || 'not installed yet (downloads on start fik)'}"
+
+  bg_tools = %w[tmux screen nohup].select { |t| which(t) }
+  puts "[#{bg_tools.empty? ? 'WARN' : 'OK'}] Background tools: #{bg_tools.empty? ? 'none' : bg_tools.join(', ')}"
+
+  has_uapi = File.exist?('/usr/bin/uapi') || !which('uapi').nil?
+  puts "[#{has_uapi ? 'OK' : 'INFO'}] cPanel uapi: #{has_uapi ? 'available' : 'not found (non-cPanel host)'}"
+
+  state = read_state
+  return puts('[INFO] Active session: none') unless state
+
+  srv_live = process_alive?(state['serverPid'])
+  puts "[#{srv_live ? 'OK' : 'FAIL'}] Local server PID #{state['serverPid']}: #{srv_live ? 'running' : 'stopped'}"
+  if state['tunnelPid']
+    tun_live = process_alive?(state['tunnelPid'])
+    puts "[#{tun_live ? 'OK' : 'FAIL'}] Tunnel PID #{state['tunnelPid']}: #{tun_live ? 'running' : 'stopped'}"
+  end
+  if state['backgroundMode']
+    sess = state['sessionName'] ? " (#{state['sessionName']})" : ''
+    puts "[INFO] Background mode: #{state['backgroundMode']}#{sess}"
+  end
+  if srv_live
+    lc = probe_url_status("http://127.0.0.1:#{state['port']}/health", 4)
+    puts "[#{lc[:ok] ? 'OK' : 'FAIL'}] Local /health: #{lc[:ok] ? 'HTTP 200' : (lc[:error] || "HTTP #{lc[:status]}")}"
+  end
+  return unless state['tunnelUrl'].to_s.start_with?('https://')
+
+  pc = probe_url_status("#{state['tunnelUrl']}/health", 6)
+  puts "[#{pc[:ok] ? 'OK' : 'FAIL'}] Public /health: #{pc[:ok] ? 'HTTP 200' : (pc[:error] || "HTTP #{pc[:status]}")}"
 end
 
 def remove_if_matches(path, marker)
@@ -690,9 +1115,19 @@ def print_help
       fik restart [options]   Rotate API key and open a fresh tunnel
       fik stop                Stop running server and tunnel
       fik status [--show-key] Check active tunnel status
+      fik doctor              Diagnose host connectivity, cloudflared, and session health
       uninstall fik           Stop fik and remove CLI files and state
       fik uninstall           Same as "uninstall fik"
       fik version             Print version
+
+    Options:
+      --read-only             Only allow read-only host and file tools
+      --no-shell              Allow files & cPanel UAPI, disable shell_exec
+      --port <number>         Bind local server to a specific port on 127.0.0.1
+      --home <dir>            Confine file operations to <dir> (default: $HOME)
+      --no-tunnel             Run local API + MCP server without Cloudflare Tunnel
+      --keepalive             Silent no-log ping every 60s to keep terminal alive
+      --background, --bg      Detach session using tmux, screen, or nohup
   HELP
 end
 
@@ -704,6 +1139,7 @@ begin
   when 'serve' then run_serve(flags)
   when 'stop' then puts(stop_existing_session ? '[fik] Stopped running server and tunnel.' : '[fik] No active session found.')
   when 'uninstall' then run_uninstall
+  when 'doctor' then run_doctor
   when 'status'
     state = read_state
     if state.nil? || !process_alive?(state['serverPid'])
@@ -716,10 +1152,19 @@ begin
     puts "      MCP URL: #{state['mcpUrl']}"
     puts "      API URL: #{state['apiUrl']}"
     puts "      Tunnel:  #{t_status}"
+    if state['backgroundMode']
+      sess = state['sessionName'] ? ": #{state['sessionName']}" : ''
+      puts "      Session: background (#{state['backgroundMode']}#{sess})"
+    end
     puts "      Started: #{state['startedAt']}"
     puts(flags[:show_key] ? "      API Key: #{state['apiKey']}" : '      API Key: (hidden — pass --show-key to display)')
   else
-    run_start(flags)
+    begin
+      run_start(flags)
+    rescue StandardError => e
+      write_bg_status(status: 'error', pid: Process.pid, error: e.message) if flags[:bg_child]
+      raise
+    end
   end
 rescue StandardError => e
   warn "[fik] Error: #{e.message}"

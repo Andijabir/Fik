@@ -21,13 +21,13 @@ Repository: https://github.com/Andijabir/Fik
 ## Install
 
 ```bash
-curl -fsSL --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | bash
+curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | bash
 ```
 
 Force a specific runtime:
 
 ```bash
-curl -fsSL --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | FIK_RUNTIME=python bash
+curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | FIK_RUNTIME=python bash
 ```
 
 To publish static Go binaries automatically via GitHub Actions (`.github/workflows/release.yml`), push a version tag:
@@ -40,9 +40,9 @@ Manual install (swap `fik.mjs` for `fik.py` or `fik.rb` as needed):
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/fik.mjs -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik
-curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/start -o ~/.local/bin/start && chmod +x ~/.local/bin/start
-curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/uninstall -o ~/.local/bin/uninstall && chmod +x ~/.local/bin/uninstall
+curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/fik.mjs -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik
+curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/start -o ~/.local/bin/start && chmod +x ~/.local/bin/start
+curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/uninstall -o ~/.local/bin/uninstall && chmod +x ~/.local/bin/uninstall
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -54,9 +54,9 @@ Start the API, MCP server, and temporary Cloudflare Tunnel:
 start fik
 ```
 
-Copy the printed block (MCP URL, REST API URL, Bearer API key, and JSON config) and paste it into your AI agent (Claude Desktop, Cursor, Windsurf, or any Streamable HTTP MCP client).
+Copy the printed block (MCP URL, REST API URL, Bearer API key, and JSON config) and paste it into your AI agent (Claude Code / Claude Desktop, Cursor, OpenBot, Windsurf, or any Streamable HTTP MCP client).
 
-If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the previous session, rotates the API key, and creates a new tunnel URL.
+If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the previous session, rotates the API key, and creates a new tunnel URL. Before printing the banner, `fik` self-checks the public `/health` endpoint and warns clearly if outbound HTTPS from the host is blocked or slow.
 
 ### Commands
 
@@ -65,8 +65,9 @@ If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the 
 | `start fik [options]` | Start (or restart with a fresh API key and tunnel URL) |
 | `fik start [options]` | Same as `start fik` |
 | `fik restart [options]` | Rotate the API key and open a new tunnel |
-| `fik status [--show-key]` | Check active server, tunnel status, and URL |
-| `fik stop` | Stop the running server and tunnel |
+| `fik status [--show-key]` | Check active server, tunnel status, background mode, and URL |
+| `fik doctor` | Diagnose `PATH`, IPv4 vs default `curl`, `cloudflared`, background tools, `uapi`, and active tunnel health |
+| `fik stop` | Stop the running server, tunnel, and any background session |
 | `uninstall fik` | Stop any active session and remove all `fik` files and shims |
 | `fik uninstall` | Same as `uninstall fik` |
 | `fik version` | Print the installed version |
@@ -75,11 +76,13 @@ If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the 
 
 | Flag | Description |
 | --- | --- |
-| `--read-only` | Only allow `host_info`, `fs_list`, and `fs_read` |
-| `--no-shell` | Allow file tools and `cpanel_uapi`, disable `shell_exec` |
+| `--read-only` | Only allow read-only host and file tools (`host_info`, `log_tail`, `proc_list`, `cron_list`, `fs_list`, `fs_search`, `fs_read`) |
+| `--no-shell` | Allow file, host, and `cpanel_uapi` tools, disable `shell_exec` |
 | `--port <number>` | Bind the local server to a specific port on `127.0.0.1` |
 | `--home <dir>` | Confine file tools to `<dir>` (defaults to `$HOME`) |
 | `--no-tunnel` | Run locally on `127.0.0.1` without opening a Cloudflare Tunnel |
+| `--keepalive` | Stay attached silently sending a no-log ping every 60s to keep the terminal active (`Ctrl+C` leaves `fik` running) |
+| `--background`, `--bg` | Run detached via `tmux`, `screen`, or `nohup` so the tunnel survives terminal disconnects (logs in `~/.fik/bg.log`; mutually exclusive with `--keepalive`) |
 
 ## Uninstall
 
@@ -90,7 +93,7 @@ uninstall fik
 Or one-line uninstall:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/uninstall.sh | bash
+curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/uninstall.sh | bash
 ```
 
 Both stop any running session/tunnel, remove `~/.fik`, remove `~/.local/bin/fik`, and remove `~/.local/bin/start` and `~/.local/bin/uninstall` only if they match the `fik` shim markers.
@@ -102,9 +105,14 @@ All endpoints require `Authorization: Bearer <api_key>` (except `/health`). MCP 
 | Tool | Method & Endpoint | Category |
 | --- | --- | --- |
 | `host_info` | `GET /api/v1/host/info` | Host |
+| `log_tail` | `GET /api/v1/logs/tail` | Host |
+| `proc_list` | `GET /api/v1/proc/list` | Host |
+| `cron_list` | `GET /api/v1/cron/list` | Host |
 | `fs_list` | `GET /api/v1/fs/list` | Files |
+| `fs_search` | `GET /api/v1/fs/search` | Files |
 | `fs_read` | `GET /api/v1/fs/read` | Files |
 | `fs_write` | `POST /api/v1/fs/write` | Files |
+| `fs_patch` | `POST /api/v1/fs/patch` | Files |
 | `fs_delete` | `DELETE /api/v1/fs/delete` | Files |
 | `cpanel_uapi` | `POST /api/v1/cpanel/uapi` | cPanel |
 | `shell_exec` | `POST /api/v1/shell/exec` | Shell |
