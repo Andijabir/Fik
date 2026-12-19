@@ -21,13 +21,13 @@ Repository: https://github.com/Andijabir/Fik
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | bash
+curl -fsSL --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | bash
 ```
 
 Force a specific runtime:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | FIK_RUNTIME=python bash
+curl -fsSL --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | FIK_RUNTIME=python bash
 ```
 
 To publish static Go binaries automatically via GitHub Actions (`.github/workflows/release.yml`), push a version tag:

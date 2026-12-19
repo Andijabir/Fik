@@ -33,7 +33,7 @@ export function QuickstartSection({
   const [installTab, setInstallTab] = useState<'one-line' | 'manual' | 'uninstall'>('one-line');
 
   const startCmd = buildStartCommand(flags);
-  const oneLineInstall = `curl -fsSL ${FIK_RAW_BASE}/install.sh | bash`;
+  const oneLineInstall = `curl -fsSL --connect-timeout 10 --max-time 60 ${FIK_RAW_BASE}/install.sh | bash`;
   const manualInstall = [
     `mkdir -p ~/.local/bin`,
     `curl -fsSL ${FIK_RAW_BASE}/fik.mjs -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik`,

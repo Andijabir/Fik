@@ -1163,26 +1163,44 @@ FIK_RUNTIME="\${FIK_RUNTIME:-auto}"
 START_URL="\${BASE_URL}/start"
 UNINSTALL_URL="\${BASE_URL}/uninstall"
 
+echo "[fik] Installer started (runtime: \${FIK_RUNTIME})..."
+
 download_file() {
   local url="$1"
   local dest="$2"
+  local err=""
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$dest"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
-  else
-    echo "[fik] Either curl or wget is required to install fik." >&2
-    exit 1
+    if curl -fsSL --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+      return 0
+    fi
+    if curl -4 -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+      return 0
+    fi
+    err="curl failed for $url"
   fi
+  if command -v wget >/dev/null 2>&1; then
+    if wget -q --timeout=15 --tries=2 -O "$dest" "$url" </dev/null; then
+      return 0
+    fi
+    err="\${err:+\$err; }wget failed for $url"
+  fi
+  if [ -z "$err" ]; then
+    echo "[fik] Either curl or wget is required to install fik." >&2
+  else
+    echo "[fik] Download failed: \${err}" >&2
+  fi
+  exit 1
 }
 
 try_download_file() {
   local url="$1"
   local dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 15 "$url" -o "$dest" 2>/dev/null
+    curl -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
+    curl -4 -fsSL --connect-timeout 5 --max-time 15 "$url" -o "$dest" </dev/null 2>/dev/null && return 0
+    return 1
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --timeout=15 -O "$dest" "$url" 2>/dev/null
+    wget -q --timeout=10 --tries=1 -O "$dest" "$url" </dev/null 2>/dev/null
   else
     return 1
   fi
@@ -1224,6 +1242,7 @@ try_install_go() {
     *) return 1 ;;
   esac
   url="\${RELEASE_BASE}/fik-\${go_os}-\${go_arch}"
+  echo "[fik] Checking prebuilt Go binary (\${go_os}/\${go_arch})..."
   rm -f "\${TMP_DIR}/fik"
   if try_download_file "$url" "\${TMP_DIR}/fik" && is_valid_binary "\${TMP_DIR}/fik"; then
     SELECTED_RUNTIME="go (\${go_os}/\${go_arch} binary)"
@@ -1236,18 +1255,18 @@ try_install_go() {
 has_node18() {
   command -v node >/dev/null 2>&1 || return 1
   local major
-  major="$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo "0")"
+  major="$(node -p "process.versions.node.split('.')[0]" </dev/null 2>/dev/null || echo "0")"
   [ "\${major:-0}" -ge 18 ]
 }
 
 has_python38() {
   command -v python3 >/dev/null 2>&1 || return 1
-  python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1
+  python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' </dev/null >/dev/null 2>&1
 }
 
 has_ruby27() {
   command -v ruby >/dev/null 2>&1 || return 1
-  ruby -e 'exit(Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("2.7") ? 0 : 1)' >/dev/null 2>&1
+  ruby -e 'exit(Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("2.7") ? 0 : 1)' </dev/null >/dev/null 2>&1
 }
 
 install_script() {
