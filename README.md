@@ -4,11 +4,19 @@ Zero-dependency CLI that exposes any web host terminal (cPanel, Plesk, DirectAdm
 
 Repository: https://github.com/Andijabir/Fik
 
-## Requirements
+## Supported Runtimes
 
-- Node.js 18 or newer
+`install.sh` picks the first available option automatically (override with `FIK_RUNTIME`):
+
+| Runtime | File | Requirement | `FIK_RUNTIME` |
+| --- | --- | --- | --- |
+| Go (static binary) | `cmd/fik/main.go` | Published GitHub Release (`linux`/`darwin`, `amd64`/`arm64`) | `FIK_RUNTIME=go` |
+| Node.js | `fik.mjs` | Node.js 18+ (stdlib only) | `FIK_RUNTIME=node` |
+| Python | `fik.py` | Python 3.8+ (stdlib only) | `FIK_RUNTIME=python` |
+| Ruby | `fik.rb` | Ruby 2.7+ (stdlib only) | `FIK_RUNTIME=ruby` |
+
 - `curl` or `wget`
-- No `sudo` or npm install required (`cloudflared` is downloaded automatically to `~/.fik/bin` if missing)
+- No `sudo` or package manager install required (`cloudflared` is downloaded automatically to `~/.fik/bin` if missing)
 
 ## Install
 
@@ -16,7 +24,19 @@ Repository: https://github.com/Andijabir/Fik
 curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | bash
 ```
 
-Manual install:
+Force a specific runtime:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | FIK_RUNTIME=python bash
+```
+
+To publish static Go binaries automatically via GitHub Actions (`.github/workflows/release.yml`), push a version tag:
+
+```bash
+git tag v1.0.0 && git push --tags
+```
+
+Manual install (swap `fik.mjs` for `fik.py` or `fik.rb` as needed):
 
 ```bash
 mkdir -p ~/.local/bin
@@ -93,16 +113,20 @@ All endpoints require `Authorization: Bearer <api_key>` (except `/health`). MCP 
 
 - Local server binds strictly to `127.0.0.1` (never `0.0.0.0`).
 - Every `start fik` generates a fresh cryptographically random Bearer token (`fik_...`).
-- Token comparison uses constant-time comparison (`crypto.timingSafeEqual`) on SHA-256 digests.
+- Token comparison uses constant-time comparison on SHA-256 digests (`crypto.timingSafeEqual`, `hmac.compare_digest`, `OpenSSL.fixed_length_secure_compare`, `subtle.ConstantTimeCompare`).
 - Session state is written to `~/.fik/state.json` with owner-only permissions (`0o600`).
-- File tools normalize paths with `path.resolve` and check realpaths to block directory traversal and symlink escapes outside `--home`.
-- `cpanel_uapi` runs without a shell (`shell: false`) with strict module, function, and key validation.
+- File tools normalize paths and check realpaths to block directory traversal and symlink escapes outside `--home`.
+- `cpanel_uapi` runs without a shell with strict module, function, and key validation.
 - Use `--read-only` or `--no-shell` whenever full shell access is not needed.
 
 ## Repository Files
 
-- `fik.mjs` — standalone Node.js 18+ CLI server and tunnel manager
-- `install.sh` — POSIX one-line installer
+- `fik.mjs` — zero-dependency Node.js 18+ CLI server and tunnel manager
+- `fik.py` — zero-dependency Python 3.8+ stdlib CLI server and tunnel manager
+- `fik.rb` — zero-dependency Ruby 2.7+ stdlib CLI server and tunnel manager
+- `cmd/fik/main.go`, `go.mod` — zero-dependency Go 1.21+ static binary source
+- `.github/workflows/release.yml` — builds and publishes Go binaries on `v*` tags
+- `install.sh` — POSIX one-line multi-runtime installer
 - `uninstall.sh` — POSIX one-line uninstaller
 - `start` — lightweight shim enabling `start fik`
 - `uninstall` — lightweight shim enabling `uninstall fik`

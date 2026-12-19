@@ -10,18 +10,33 @@ if [ -x "${BIN_DIR}/fik" ]; then
   exit 0
 fi
 
-if [ -f "${FIK_DIR}/state.json" ] && command -v node >/dev/null 2>&1; then
-  node -e "
-    const fs = require('node:fs');
-    try {
-      const s = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
-      for (const pid of [s.tunnelPid, s.serverPid]) {
-        if (typeof pid === 'number' && pid > 0) {
-          try { process.kill(pid, 'SIGTERM'); } catch {}
+if [ -f "${FIK_DIR}/state.json" ]; then
+  if command -v node >/dev/null 2>&1; then
+    node -e "
+      const fs = require('node:fs');
+      try {
+        const s = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+        for (const pid of [s.tunnelPid, s.serverPid]) {
+          if (typeof pid === 'number' && pid > 0) {
+            try { process.kill(pid, 'SIGTERM'); } catch {}
+          }
         }
-      }
-    } catch {}
-  " "${FIK_DIR}/state.json" || true
+      } catch {}
+    " "${FIK_DIR}/state.json" || true
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c "
+import json, os, signal, sys
+try:
+    s = json.load(open(sys.argv[1]))
+    for k in ('tunnelPid', 'serverPid'):
+        pid = s.get(k)
+        if isinstance(pid, int) and pid > 0:
+            try: os.kill(pid, signal.SIGTERM)
+            except OSError: pass
+except Exception:
+    pass
+" "${FIK_DIR}/state.json" || true
+  fi
 fi
 
 if [ -d "${FIK_DIR}" ]; then

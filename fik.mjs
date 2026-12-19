@@ -20,6 +20,8 @@ const FIK_DIR = path.join(os.homedir(), '.fik');
 const BIN_DIR = path.join(FIK_DIR, 'bin');
 const STATE_FILE = path.join(FIK_DIR, 'state.json');
 const LOG_FILE = path.join(FIK_DIR, 'fik.log');
+const SERVER_LOG_FILE = path.join(FIK_DIR, 'server.log');
+const TUNNEL_LOG_FILE = path.join(FIK_DIR, 'tunnel.log');
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SHELL_OUTPUT = 128 * 1024;
@@ -773,74 +775,85 @@ async function resolveCloudflared() {
   return localBin;
 }
 
-function startTunnel(cloudflaredBin, localPort) {
-  return new Promise((resolve, reject) => {
-    const logStream = fs.openSync(LOG_FILE, 'a', 0o600);
-    const child = spawn(
-      cloudflaredBin,
-      ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${localPort}`],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true,
-      }
-    );
+function readLogTail(filePath, lines = 8) {
+  try {
+    const content = fs.readFileSync(filePath, 'utf8').trim();
+    if (!content) return '';
+    return content.split(/\r?\n/).slice(-lines).join('\n');
+  } catch {
+    return '';
+  }
+}
 
-    let settled = false;
-    let outputBuf = '';
-    const urlRegex = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+async function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
-    const onData = (chunk) => {
-      const text = chunk.toString('utf8');
-      try {
-        fs.writeSync(logStream, text);
-      } catch {
-        // Ignore log write failure
-      }
-      if (!settled) {
-        outputBuf += text;
-        const match = outputBuf.match(urlRegex);
-        if (match) {
-          settled = true;
-          clearTimeout(timer);
-          child.stdout.destroy();
-          child.stderr.destroy();
-          try {
-            fs.closeSync(logStream);
-          } catch {
-            // Ignore close failure
-          }
-          child.unref();
-          resolve({ tunnelUrl: match[0], tunnelPid: child.pid });
-        }
-      }
-    };
+async function startTunnel(cloudflaredBin, localPort) {
+  // Redirect stdout/stderr to a regular file (never a pipe) so cloudflared cannot
+  // hit SIGPIPE/EPIPE and exit after "start fik" returns to the shell prompt.
+  const logFd = fs.openSync(TUNNEL_LOG_FILE, 'w', 0o600);
+  const child = spawn(
+    cloudflaredBin,
+    ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${localPort}`],
+    {
+      stdio: ['ignore', logFd, logFd],
+      detached: true,
+    }
+  );
+  try {
+    fs.closeSync(logFd);
+  } catch {
+    // Child holds its own duplicated descriptor
+  }
+  child.unref();
 
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
+  const urlRegex = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+  const deadline = Date.now() + 40000;
+  let tunnelUrl = '';
+  let urlSeenAt = 0;
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        killPid(child.pid);
-        reject(new Error('Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/fik.log'));
-      }
-    }, 30000);
+  while (Date.now() < deadline) {
+    let text = '';
+    try {
+      text = fs.readFileSync(TUNNEL_LOG_FILE, 'utf8');
+    } catch {
+      // File may still be empty
+    }
 
-    child.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
+    if (!tunnelUrl) {
+      const match = text.match(urlRegex);
+      if (match) {
+        tunnelUrl = match[0];
+        urlSeenAt = Date.now();
       }
-    });
-    child.on('exit', (code) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error(`cloudflared exited early (code ${code}). Check ~/.fik/fik.log`));
+    }
+
+    if (tunnelUrl && /Registered tunnel connection/i.test(text)) {
+      if (!isProcessAlive(child.pid)) {
+        const tail = readLogTail(TUNNEL_LOG_FILE);
+        throw new Error(`cloudflared exited right after connecting.${tail ? '\n' + tail : ''}`);
       }
-    });
-  });
+      return { tunnelUrl, tunnelPid: child.pid };
+    }
+
+    if (!isProcessAlive(child.pid)) {
+      const tail = readLogTail(TUNNEL_LOG_FILE);
+      throw new Error(`cloudflared exited early. Check ~/.fik/tunnel.log${tail ? '\n' + tail : ''}`);
+    }
+
+    // If URL was printed and cloudflared is still alive after 15s, return it
+    // (some restricted networks log registration slightly differently).
+    if (tunnelUrl && Date.now() - urlSeenAt >= 15000) {
+      return { tunnelUrl, tunnelPid: child.pid };
+    }
+
+    await sleepMs(150);
+  }
+
+  killPid(child.pid);
+  const tail = readLogTail(TUNNEL_LOG_FILE);
+  throw new Error(`Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log${tail ? '\n' + tail : ''}`);
 }
 
 function printBanner(state) {
@@ -906,46 +919,44 @@ async function runStart(flags) {
   if (flags.readOnly) childArgs.push('--read-only');
   if (flags.noShell) childArgs.push('--no-shell');
 
-  const logFd = fs.openSync(LOG_FILE, 'a', 0o600);
+  const serverLogFd = fs.openSync(SERVER_LOG_FILE, 'w', 0o600);
+  const errLogFd = fs.openSync(LOG_FILE, 'a', 0o600);
   const serverChild = spawn(process.execPath, childArgs, {
     detached: true,
-    stdio: ['ignore', 'pipe', logFd],
+    stdio: ['ignore', serverLogFd, errLogFd],
   });
-
-  const serverInfo = await new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => {
-      killPid(serverChild.pid);
-      reject(new Error('Timed out starting local fik API/MCP server.'));
-    }, 10000);
-    serverChild.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl >= 0) {
-        clearTimeout(timer);
-        serverChild.stdout.destroy();
-        try {
-          fs.closeSync(logFd);
-        } catch {
-          // Ignore close failure
-        }
-        try {
-          resolve(JSON.parse(buf.slice(0, nl)));
-        } catch (err) {
-          reject(err);
-        }
-      }
-    });
-    serverChild.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    serverChild.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Server exited early with code ${code}. Check ~/.fik/fik.log`));
-    });
-  });
+  try {
+    fs.closeSync(serverLogFd);
+    fs.closeSync(errLogFd);
+  } catch {
+    // Child holds its own duplicated descriptors
+  }
   serverChild.unref();
+
+  let serverInfo = null;
+  const serverDeadline = Date.now() + 10000;
+  while (Date.now() < serverDeadline) {
+    let text = '';
+    try {
+      text = fs.readFileSync(SERVER_LOG_FILE, 'utf8');
+    } catch {
+      // Wait for first line
+    }
+    const nl = text.indexOf('\n');
+    if (nl >= 0) {
+      serverInfo = JSON.parse(text.slice(0, nl));
+      break;
+    }
+    if (!isProcessAlive(serverChild.pid)) {
+      const tail = readLogTail(LOG_FILE);
+      throw new Error(`Server exited early. Check ~/.fik/fik.log${tail ? '\n' + tail : ''}`);
+    }
+    await sleepMs(50);
+  }
+  if (!serverInfo) {
+    killPid(serverChild.pid);
+    throw new Error('Timed out starting local fik API/MCP server.');
+  }
 
   console.log(`[fik] Local API + MCP server running on http://127.0.0.1:${serverInfo.port}`);
 

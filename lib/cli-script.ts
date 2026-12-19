@@ -23,6 +23,8 @@ const FIK_DIR = path.join(os.homedir(), '.fik');
 const BIN_DIR = path.join(FIK_DIR, 'bin');
 const STATE_FILE = path.join(FIK_DIR, 'state.json');
 const LOG_FILE = path.join(FIK_DIR, 'fik.log');
+const SERVER_LOG_FILE = path.join(FIK_DIR, 'server.log');
+const TUNNEL_LOG_FILE = path.join(FIK_DIR, 'tunnel.log');
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SHELL_OUTPUT = 128 * 1024;
@@ -776,74 +778,85 @@ async function resolveCloudflared() {
   return localBin;
 }
 
-function startTunnel(cloudflaredBin, localPort) {
-  return new Promise((resolve, reject) => {
-    const logStream = fs.openSync(LOG_FILE, 'a', 0o600);
-    const child = spawn(
-      cloudflaredBin,
-      ['tunnel', '--no-autoupdate', '--url', \`http://127.0.0.1:\${localPort}\`],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true,
-      }
-    );
+function readLogTail(filePath, lines = 8) {
+  try {
+    const content = fs.readFileSync(filePath, 'utf8').trim();
+    if (!content) return '';
+    return content.split(/\\r?\\n/).slice(-lines).join('\\n');
+  } catch {
+    return '';
+  }
+}
 
-    let settled = false;
-    let outputBuf = '';
-    const urlRegex = /https:\\/\\/[a-z0-9-]+\\.trycloudflare\\.com/i;
+async function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
-    const onData = (chunk) => {
-      const text = chunk.toString('utf8');
-      try {
-        fs.writeSync(logStream, text);
-      } catch {
-        // Ignore log write failure
-      }
-      if (!settled) {
-        outputBuf += text;
-        const match = outputBuf.match(urlRegex);
-        if (match) {
-          settled = true;
-          clearTimeout(timer);
-          child.stdout.destroy();
-          child.stderr.destroy();
-          try {
-            fs.closeSync(logStream);
-          } catch {
-            // Ignore close failure
-          }
-          child.unref();
-          resolve({ tunnelUrl: match[0], tunnelPid: child.pid });
-        }
-      }
-    };
+async function startTunnel(cloudflaredBin, localPort) {
+  // Redirect stdout/stderr to a regular file (never a pipe) so cloudflared cannot
+  // hit SIGPIPE/EPIPE and exit after "start fik" returns to the shell prompt.
+  const logFd = fs.openSync(TUNNEL_LOG_FILE, 'w', 0o600);
+  const child = spawn(
+    cloudflaredBin,
+    ['tunnel', '--no-autoupdate', '--url', \`http://127.0.0.1:\${localPort}\`],
+    {
+      stdio: ['ignore', logFd, logFd],
+      detached: true,
+    }
+  );
+  try {
+    fs.closeSync(logFd);
+  } catch {
+    // Child holds its own duplicated descriptor
+  }
+  child.unref();
 
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
+  const urlRegex = /https:\\/\\/[a-z0-9-]+\\.trycloudflare\\.com/i;
+  const deadline = Date.now() + 40000;
+  let tunnelUrl = '';
+  let urlSeenAt = 0;
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        killPid(child.pid);
-        reject(new Error('Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/fik.log'));
-      }
-    }, 30000);
+  while (Date.now() < deadline) {
+    let text = '';
+    try {
+      text = fs.readFileSync(TUNNEL_LOG_FILE, 'utf8');
+    } catch {
+      // File may still be empty
+    }
 
-    child.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
+    if (!tunnelUrl) {
+      const match = text.match(urlRegex);
+      if (match) {
+        tunnelUrl = match[0];
+        urlSeenAt = Date.now();
       }
-    });
-    child.on('exit', (code) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error(\`cloudflared exited early (code \${code}). Check ~/.fik/fik.log\`));
+    }
+
+    if (tunnelUrl && /Registered tunnel connection/i.test(text)) {
+      if (!isProcessAlive(child.pid)) {
+        const tail = readLogTail(TUNNEL_LOG_FILE);
+        throw new Error(\`cloudflared exited right after connecting.\${tail ? '\\n' + tail : ''}\`);
       }
-    });
-  });
+      return { tunnelUrl, tunnelPid: child.pid };
+    }
+
+    if (!isProcessAlive(child.pid)) {
+      const tail = readLogTail(TUNNEL_LOG_FILE);
+      throw new Error(\`cloudflared exited early. Check ~/.fik/tunnel.log\${tail ? '\\n' + tail : ''}\`);
+    }
+
+    // If URL was printed and cloudflared is still alive after 15s, return it
+    // (some restricted networks log registration slightly differently).
+    if (tunnelUrl && Date.now() - urlSeenAt >= 15000) {
+      return { tunnelUrl, tunnelPid: child.pid };
+    }
+
+    await sleepMs(150);
+  }
+
+  killPid(child.pid);
+  const tail = readLogTail(TUNNEL_LOG_FILE);
+  throw new Error(\`Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log\${tail ? '\\n' + tail : ''}\`);
 }
 
 function printBanner(state) {
@@ -909,46 +922,44 @@ async function runStart(flags) {
   if (flags.readOnly) childArgs.push('--read-only');
   if (flags.noShell) childArgs.push('--no-shell');
 
-  const logFd = fs.openSync(LOG_FILE, 'a', 0o600);
+  const serverLogFd = fs.openSync(SERVER_LOG_FILE, 'w', 0o600);
+  const errLogFd = fs.openSync(LOG_FILE, 'a', 0o600);
   const serverChild = spawn(process.execPath, childArgs, {
     detached: true,
-    stdio: ['ignore', 'pipe', logFd],
+    stdio: ['ignore', serverLogFd, errLogFd],
   });
-
-  const serverInfo = await new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => {
-      killPid(serverChild.pid);
-      reject(new Error('Timed out starting local fik API/MCP server.'));
-    }, 10000);
-    serverChild.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\\n');
-      if (nl >= 0) {
-        clearTimeout(timer);
-        serverChild.stdout.destroy();
-        try {
-          fs.closeSync(logFd);
-        } catch {
-          // Ignore close failure
-        }
-        try {
-          resolve(JSON.parse(buf.slice(0, nl)));
-        } catch (err) {
-          reject(err);
-        }
-      }
-    });
-    serverChild.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    serverChild.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(\`Server exited early with code \${code}. Check ~/.fik/fik.log\`));
-    });
-  });
+  try {
+    fs.closeSync(serverLogFd);
+    fs.closeSync(errLogFd);
+  } catch {
+    // Child holds its own duplicated descriptors
+  }
   serverChild.unref();
+
+  let serverInfo = null;
+  const serverDeadline = Date.now() + 10000;
+  while (Date.now() < serverDeadline) {
+    let text = '';
+    try {
+      text = fs.readFileSync(SERVER_LOG_FILE, 'utf8');
+    } catch {
+      // Wait for first line
+    }
+    const nl = text.indexOf('\\n');
+    if (nl >= 0) {
+      serverInfo = JSON.parse(text.slice(0, nl));
+      break;
+    }
+    if (!isProcessAlive(serverChild.pid)) {
+      const tail = readLogTail(LOG_FILE);
+      throw new Error(\`Server exited early. Check ~/.fik/fik.log\${tail ? '\\n' + tail : ''}\`);
+    }
+    await sleepMs(50);
+  }
+  if (!serverInfo) {
+    killPid(serverChild.pid);
+    throw new Error('Timed out starting local fik API/MCP server.');
+  }
 
   console.log(\`[fik] Local API + MCP server running on http://127.0.0.1:\${serverInfo.port}\`);
 
@@ -1138,6 +1149,7 @@ export function buildInstallScript(rawBase: string = FIK_RAW_BASE): string {
   const baseUrl = /^https?:\/\/[a-zA-Z0-9.-]+(:\d{1,5})?(\/[a-zA-Z0-9_./-]*)?$/.test(safeBase)
     ? safeBase
     : FIK_RAW_BASE;
+  const releaseBase = `${FIK_REPO_URL}/releases/latest/download`;
 
   return `#!/usr/bin/env bash
 set -euo pipefail
@@ -1145,8 +1157,9 @@ set -euo pipefail
 HOME_DIR="\${HOME:-$(cd ~ && pwd)}"
 BIN_DIR="\${HOME_DIR}/.local/bin"
 BASE_URL="\${FIK_BASE_URL:-${baseUrl}}"
+RELEASE_BASE="\${FIK_RELEASE_BASE:-${releaseBase}}"
+FIK_RUNTIME="\${FIK_RUNTIME:-auto}"
 
-FIK_URL="\${BASE_URL}/fik.mjs"
 START_URL="\${BASE_URL}/start"
 UNINSTALL_URL="\${BASE_URL}/uninstall"
 
@@ -1163,32 +1176,172 @@ download_file() {
   fi
 }
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "[fik] Node.js 18+ is required. Install Node.js via cPanel Setup Node.js App or nvm first." >&2
-  exit 1
-fi
+try_download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 15 "$url" -o "$dest" 2>/dev/null
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=15 -O "$dest" "$url" 2>/dev/null
+  else
+    return 1
+  fi
+}
 
-NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo "0")
-if [ "\${NODE_MAJOR}" -lt 18 ]; then
-  echo "[fik] Found Node.js v\${NODE_MAJOR}. Please upgrade to Node.js 18 or newer." >&2
-  exit 1
-fi
+is_valid_binary() {
+  local file="$1"
+  if [ ! -f "$file" ]; then
+    return 1
+  fi
+  local size
+  size="$(wc -c < "$file" | tr -d ' ')"
+  if [ "\${size:-0}" -lt 500000 ]; then
+    return 1
+  fi
+  if command -v od >/dev/null 2>&1; then
+    local magic
+    magic="$(od -An -tx1 -N4 "$file" 2>/dev/null | tr -d ' \\n')"
+    case "$magic" in
+      7f454c46|cffaedfe|feedfacf|cafebabe|bebafeca) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+try_install_go() {
+  local os_name arch_name go_os go_arch url
+  os_name="$(uname -s 2>/dev/null || echo unknown)"
+  arch_name="$(uname -m 2>/dev/null || echo unknown)"
+  case "$os_name" in
+    Linux) go_os="linux" ;;
+    Darwin) go_os="darwin" ;;
+    *) return 1 ;;
+  esac
+  case "$arch_name" in
+    x86_64|amd64) go_arch="amd64" ;;
+    aarch64|arm64) go_arch="arm64" ;;
+    *) return 1 ;;
+  esac
+  url="\${RELEASE_BASE}/fik-\${go_os}-\${go_arch}"
+  rm -f "\${TMP_DIR}/fik"
+  if try_download_file "$url" "\${TMP_DIR}/fik" && is_valid_binary "\${TMP_DIR}/fik"; then
+    SELECTED_RUNTIME="go (\${go_os}/\${go_arch} binary)"
+    return 0
+  fi
+  rm -f "\${TMP_DIR}/fik"
+  return 1
+}
+
+has_node18() {
+  command -v node >/dev/null 2>&1 || return 1
+  local major
+  major="$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo "0")"
+  [ "\${major:-0}" -ge 18 ]
+}
+
+has_python38() {
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1
+}
+
+has_ruby27() {
+  command -v ruby >/dev/null 2>&1 || return 1
+  ruby -e 'exit(Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("2.7") ? 0 : 1)' >/dev/null 2>&1
+}
+
+install_script() {
+  local runtime="$1"
+  local file_url=""
+  local shebang=""
+  case "$runtime" in
+    node)
+      file_url="\${BASE_URL}/fik.mjs"
+      shebang='^#!/usr/bin/env node'
+      ;;
+    python)
+      file_url="\${BASE_URL}/fik.py"
+      shebang='^#!/usr/bin/env python3'
+      ;;
+    ruby)
+      file_url="\${BASE_URL}/fik.rb"
+      shebang='^#!/usr/bin/env ruby'
+      ;;
+    *)
+      echo "[fik] Unknown runtime: \${runtime}" >&2
+      exit 1
+      ;;
+  esac
+
+  echo "[fik] Downloading \${runtime} CLI from \${file_url}..."
+  download_file "\${file_url}" "\${TMP_DIR}/fik"
+  if ! head -n 1 "\${TMP_DIR}/fik" | grep -q "\${shebang}"; then
+    echo "[fik] Downloaded file is not a valid \${runtime} fik CLI script (got HTML or unexpected response)." >&2
+    echo "[fik] Check that \${file_url} is reachable and returns raw source code." >&2
+    exit 1
+  fi
+  SELECTED_RUNTIME="\${runtime}"
+}
 
 mkdir -p "\${BIN_DIR}"
 TMP_DIR="$(mktemp -d "\${BIN_DIR}/.fik-install.XXXXXX")"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
-echo "[fik] Downloading from \${BASE_URL}..."
-download_file "\${FIK_URL}" "\${TMP_DIR}/fik"
+SELECTED_RUNTIME=""
+
+case "\${FIK_RUNTIME}" in
+  auto)
+    if try_install_go; then
+      :
+    elif has_node18; then
+      install_script node
+    elif has_python38; then
+      install_script python
+    elif has_ruby27; then
+      install_script ruby
+    else
+      echo "[fik] No supported runtime found." >&2
+      echo "[fik] Need one of: published Go release binary, Node.js 18+, Python 3.8+, or Ruby 2.7+." >&2
+      exit 1
+    fi
+    ;;
+  go)
+    if ! try_install_go; then
+      echo "[fik] Could not download a valid Go release binary from \${RELEASE_BASE}." >&2
+      echo "[fik] Publish a release tag (v*) or run with FIK_RUNTIME=node|python|ruby|auto." >&2
+      exit 1
+    fi
+    ;;
+  node)
+    if ! has_node18; then
+      echo "[fik] Node.js 18+ is required for FIK_RUNTIME=node." >&2
+      exit 1
+    fi
+    install_script node
+    ;;
+  python|python3)
+    if ! has_python38; then
+      echo "[fik] Python 3.8+ is required for FIK_RUNTIME=python." >&2
+      exit 1
+    fi
+    install_script python
+    ;;
+  ruby)
+    if ! has_ruby27; then
+      echo "[fik] Ruby 2.7+ is required for FIK_RUNTIME=ruby." >&2
+      exit 1
+    fi
+    install_script ruby
+    ;;
+  *)
+    echo "[fik] Invalid FIK_RUNTIME='\${FIK_RUNTIME}'. Use: auto, go, node, python, or ruby." >&2
+    exit 1
+    ;;
+esac
+
 download_file "\${START_URL}" "\${TMP_DIR}/start"
 download_file "\${UNINSTALL_URL}" "\${TMP_DIR}/uninstall"
 
-# Guard against HTML error pages or auth redirects
-if ! head -n 1 "\${TMP_DIR}/fik" | grep -q '^#!/usr/bin/env node'; then
-  echo "[fik] Downloaded file is not a valid fik CLI script (got HTML or unexpected response)." >&2
-  echo "[fik] Check that \${FIK_URL} is reachable and returns raw JavaScript." >&2
-  exit 1
-fi
 if ! grep -q '# fik-start-shim' "\${TMP_DIR}/start"; then
   echo "[fik] Downloaded start shim is invalid from \${START_URL}." >&2
   exit 1
@@ -1218,7 +1371,7 @@ case ":\${PATH}:" in
 esac
 
 echo ""
-echo "Installed fik to \${BIN_DIR}/fik"
+echo "Installed fik (\${SELECTED_RUNTIME}) to \${BIN_DIR}/fik"
 echo "Repo: ${FIK_REPO_URL}"
 echo ""
 echo "Start (or renew tunnel):  start fik"
@@ -1240,18 +1393,33 @@ if [ -x "\${BIN_DIR}/fik" ]; then
   exit 0
 fi
 
-if [ -f "\${FIK_DIR}/state.json" ] && command -v node >/dev/null 2>&1; then
-  node -e "
-    const fs = require('node:fs');
-    try {
-      const s = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
-      for (const pid of [s.tunnelPid, s.serverPid]) {
-        if (typeof pid === 'number' && pid > 0) {
-          try { process.kill(pid, 'SIGTERM'); } catch {}
+if [ -f "\${FIK_DIR}/state.json" ]; then
+  if command -v node >/dev/null 2>&1; then
+    node -e "
+      const fs = require('node:fs');
+      try {
+        const s = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+        for (const pid of [s.tunnelPid, s.serverPid]) {
+          if (typeof pid === 'number' && pid > 0) {
+            try { process.kill(pid, 'SIGTERM'); } catch {}
+          }
         }
-      }
-    } catch {}
-  " "\${FIK_DIR}/state.json" || true
+      } catch {}
+    " "\${FIK_DIR}/state.json" || true
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c "
+import json, os, signal, sys
+try:
+    s = json.load(open(sys.argv[1]))
+    for k in ('tunnelPid', 'serverPid'):
+        pid = s.get(k)
+        if isinstance(pid, int) and pid > 0:
+            try: os.kill(pid, signal.SIGTERM)
+            except OSError: pass
+except Exception:
+    pass
+" "\${FIK_DIR}/state.json" || true
+  fi
 fi
 
 if [ -d "\${FIK_DIR}" ]; then

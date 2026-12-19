@@ -155,7 +155,7 @@ export function QuickstartSection({
               <p className="text-xs text-slate-500">
                 {installTab === 'uninstall'
                   ? 'Stops any running tunnel and removes ~/.fik and fik shims'
-                  : 'Requires Node.js 18+ · No sudo needed · Auto-fetches cloudflared to ~/.fik/bin'}
+                  : 'Auto-selects Go binary, Node.js 18+, Python 3.8+, or Ruby 2.7+ · No sudo needed'}
               </p>
             </div>
 

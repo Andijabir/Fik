@@ -18,6 +18,9 @@ import { TesterSection } from './tester-section';
 
 interface FikConsoleProps {
   cliScript: string;
+  pythonScript: string;
+  rubyScript: string;
+  goScript: string;
   installScript: string;
   uninstallScript: string;
   shimScript: string;
@@ -34,6 +37,9 @@ const DEFAULT_FLAGS: FikFlags = {
 
 export function FikConsole({
   cliScript,
+  pythonScript,
+  rubyScript,
+  goScript,
   installScript,
   uninstallScript,
   shimScript,
@@ -132,6 +138,9 @@ export function FikConsole({
           <ToolsSection flags={flags} />
           <SourceSection
             cliScript={cliScript}
+            pythonScript={pythonScript}
+            rubyScript={rubyScript}
+            goScript={goScript}
             installScript={installScript}
             uninstallScript={uninstallScript}
             shimScript={shimScript}

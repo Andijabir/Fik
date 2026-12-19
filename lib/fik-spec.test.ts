@@ -91,18 +91,44 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
 
   const install = buildInstallScript(FIK_RAW_BASE);
   assert.ok(install.includes(FIK_RAW_BASE));
+  assert.ok(install.includes('FIK_RUNTIME'));
+  assert.ok(install.includes('releases/latest/download'));
+  assert.ok(install.includes('fik.mjs'));
+  assert.ok(install.includes('fik.py'));
+  assert.ok(install.includes('fik.rb'));
   assert.ok(install.includes('download_file'));
   assert.ok(install.includes('uninstall fik'));
 
   const uninstall = buildUninstallScript();
   assert.ok(uninstall.includes('# fik-start-shim'));
   assert.ok(uninstall.includes('# fik-uninstall-shim'));
+  assert.ok(uninstall.includes('python3'));
 
   assert.equal(fs.readFileSync('fik.mjs', 'utf8'), cli);
   assert.equal(fs.readFileSync('install.sh', 'utf8'), install);
   assert.equal(fs.readFileSync('uninstall.sh', 'utf8'), uninstall);
   assert.equal(fs.readFileSync('start', 'utf8'), startShim);
   assert.equal(fs.readFileSync('uninstall', 'utf8'), uninstallShim);
+
+  const pyCli = fs.readFileSync('fik.py', 'utf8');
+  assert.ok(pyCli.startsWith('#!/usr/bin/env python3'));
+  assert.ok(pyCli.includes('hmac.compare_digest'));
+  assert.ok(pyCli.includes('resolve_confined_path'));
+  assert.ok(pyCli.includes('cpanel_uapi'));
+  assert.ok(pyCli.includes('uninstall'));
+
+  const rbCli = fs.readFileSync('fik.rb', 'utf8');
+  assert.ok(rbCli.startsWith('#!/usr/bin/env ruby'));
+  assert.ok(rbCli.includes('fixed_length_secure_compare'));
+  assert.ok(rbCli.includes('cpanel_uapi'));
+  assert.ok(rbCli.includes('uninstall'));
+
+  const goCli = fs.readFileSync('cmd/fik/main.go', 'utf8');
+  assert.ok(goCli.includes('subtle.ConstantTimeCompare'));
+  assert.ok(goCli.includes('cpanel_uapi'));
+  assert.ok(goCli.includes('uninstall'));
+  assert.ok(fs.readFileSync('go.mod', 'utf8').includes('module github.com/Andijabir/Fik'));
+  assert.ok(fs.readFileSync('.github/workflows/release.yml', 'utf8').includes("CGO_ENABLED: '0'"));
 });
 
 test('dry-run MCP handler enforces read-only and no-shell modes', () => {
