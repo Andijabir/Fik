@@ -1,0 +1,6 @@
+{
+  "name": "fik",
+  "description": "Zero-dependency CLI that exposes any web host terminal (cPanel, Plesk, DirectAdmin, Linux) as an authenticated MCP server and REST API over a temporary Cloudflare Tunnel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
