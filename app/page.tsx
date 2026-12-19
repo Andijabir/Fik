@@ -1,20 +1,21 @@
-import { headers } from 'next/headers';
-import { buildFikCliScript, buildInstallScript, buildStartShimScript } from '@/lib/cli-script';
-import { generatePreviewBundle, sanitizeOrigin } from '@/lib/fik-spec';
+import {
+  buildFikCliScript,
+  buildInstallScript,
+  buildStartShimScript,
+  buildUninstallScript,
+  buildUninstallShimScript,
+} from '@/lib/cli-script';
+import { FIK_RAW_BASE, generatePreviewBundle } from '@/lib/fik-spec';
 import { FikConsole } from '@/components/fik-console';
 
 export const dynamic = 'force-dynamic';
 
 export default async function HomePage() {
-  const hdrs = await headers();
-  const host = hdrs.get('x-forwarded-host') || hdrs.get('host') || 'localhost:3000';
-  const proto = hdrs.get('x-forwarded-proto') || (host.startsWith('localhost') ? 'http' : 'https');
-  const rawOrigin = process.env.APP_URL?.trim() || `${proto}://${host}`;
-  const origin = sanitizeOrigin(rawOrigin);
-
   const cliScript = buildFikCliScript();
-  const installScript = buildInstallScript(origin);
+  const installScript = buildInstallScript(FIK_RAW_BASE);
+  const uninstallScript = buildUninstallScript();
   const shimScript = buildStartShimScript();
+  const uninstallShimScript = buildUninstallShimScript();
   const initialBundle = generatePreviewBundle(
     { readOnly: false, noShell: false, port: '', home: '' },
     0
@@ -22,10 +23,11 @@ export default async function HomePage() {
 
   return (
     <FikConsole
-      origin={origin}
       cliScript={cliScript}
       installScript={installScript}
+      uninstallScript={uninstallScript}
       shimScript={shimScript}
+      uninstallShimScript={uninstallShimScript}
       initialBundle={initialBundle}
     />
   );

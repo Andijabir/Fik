@@ -10,7 +10,15 @@ import {
   sanitizeOrigin,
   validateTryCloudflareUrl,
 } from './fik-spec';
-import { buildFikCliScript, buildInstallScript, buildStartShimScript } from './cli-script';
+import fs from 'node:fs';
+import {
+  buildFikCliScript,
+  buildInstallScript,
+  buildStartShimScript,
+  buildUninstallScript,
+  buildUninstallShimScript,
+} from './cli-script';
+import { FIK_RAW_BASE, FIK_REPO_URL } from './fik-spec';
 import { buildRpcPreset, handleDryRunRpc } from './mcp-protocol';
 
 test('buildStartCommand reflects flags cleanly', () => {
@@ -62,21 +70,39 @@ test('validateTryCloudflareUrl enforces SSRF allowlist', () => {
   assert.equal(validateTryCloudflareUrl('https://foo.trycloudflare.com:8443/mcp').ok, false);
 });
 
-test('generated CLI and installer contain required commands and safeguards', () => {
+test('generated CLI, installer, and uninstaller match repo files and safeguards', () => {
   const cli = buildFikCliScript();
   assert.ok(cli.includes('timingSafeEqual'));
   assert.ok(cli.includes('resolveConfinedPath'));
   assert.ok(cli.includes('trycloudflare\\.com'));
   assert.ok(cli.includes('cpanel_uapi'));
   assert.ok(cli.includes('start fik'));
+  assert.ok(cli.includes('uninstall fik'));
   assert.ok(cli.includes('stopExistingSession'));
+  assert.ok(cli.includes(FIK_REPO_URL));
 
-  const shim = buildStartShimScript();
-  assert.ok(shim.includes('if [ "$1" = "fik" ]'));
+  const startShim = buildStartShimScript();
+  assert.ok(startShim.includes('# fik-start-shim'));
+  assert.ok(startShim.includes('= "fik"'));
 
-  const install = buildInstallScript('https://demo.example.com');
-  assert.ok(install.includes('https://demo.example.com/api/cli'));
-  assert.ok(install.includes('start fik'));
+  const uninstallShim = buildUninstallShimScript();
+  assert.ok(uninstallShim.includes('# fik-uninstall-shim'));
+  assert.ok(uninstallShim.includes('uninstall'));
+
+  const install = buildInstallScript(FIK_RAW_BASE);
+  assert.ok(install.includes(FIK_RAW_BASE));
+  assert.ok(install.includes('download_file'));
+  assert.ok(install.includes('uninstall fik'));
+
+  const uninstall = buildUninstallScript();
+  assert.ok(uninstall.includes('# fik-start-shim'));
+  assert.ok(uninstall.includes('# fik-uninstall-shim'));
+
+  assert.equal(fs.readFileSync('fik.mjs', 'utf8'), cli);
+  assert.equal(fs.readFileSync('install.sh', 'utf8'), install);
+  assert.equal(fs.readFileSync('uninstall.sh', 'utf8'), uninstall);
+  assert.equal(fs.readFileSync('start', 'utf8'), startShim);
+  assert.equal(fs.readFileSync('uninstall', 'utf8'), uninstallShim);
 });
 
 test('dry-run MCP handler enforces read-only and no-shell modes', () => {

@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import {
+  FIK_RAW_BASE,
   buildAgentPrompt,
   buildCurlExample,
   buildMcpJson,
@@ -16,7 +17,6 @@ import { CopyButton } from './copy-button';
 type PreviewTab = 'terminal' | 'prompt' | 'json' | 'curl';
 
 interface QuickstartSectionProps {
-  origin: string;
   flags: FikFlags;
   onFlagsChange: (next: FikFlags) => void;
   bundle: AgentConfigBundle;
@@ -24,25 +24,35 @@ interface QuickstartSectionProps {
 }
 
 export function QuickstartSection({
-  origin,
   flags,
   onFlagsChange,
   bundle,
   onRegenerate,
 }: QuickstartSectionProps) {
   const [tab, setTab] = useState<PreviewTab>('terminal');
-  const [installTab, setInstallTab] = useState<'one-line' | 'manual'>('one-line');
+  const [installTab, setInstallTab] = useState<'one-line' | 'manual' | 'uninstall'>('one-line');
 
   const startCmd = buildStartCommand(flags);
-  const oneLineInstall = `curl -fsSL ${origin}/api/install.sh | bash`;
+  const oneLineInstall = `curl -fsSL ${FIK_RAW_BASE}/install.sh | bash`;
   const manualInstall = [
     `mkdir -p ~/.local/bin`,
-    `curl -fsSL ${origin}/api/cli -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik`,
-    `curl -fsSL ${origin}/api/start-shim -o ~/.local/bin/start && chmod +x ~/.local/bin/start`,
+    `curl -fsSL ${FIK_RAW_BASE}/fik.mjs -o ~/.local/bin/fik && chmod +x ~/.local/bin/fik`,
+    `curl -fsSL ${FIK_RAW_BASE}/start -o ~/.local/bin/start && chmod +x ~/.local/bin/start`,
+    `curl -fsSL ${FIK_RAW_BASE}/uninstall -o ~/.local/bin/uninstall && chmod +x ~/.local/bin/uninstall`,
     `export PATH="$HOME/.local/bin:$PATH"`,
   ].join('\n');
+  const uninstallText = [
+    `uninstall fik`,
+    `# or one-line uninstall:`,
+    `curl -fsSL ${FIK_RAW_BASE}/uninstall.sh | bash`,
+  ].join('\n');
 
-  const activeInstallText = installTab === 'one-line' ? oneLineInstall : manualInstall;
+  const activeInstallText =
+    installTab === 'one-line'
+      ? oneLineInstall
+      : installTab === 'manual'
+        ? manualInstall
+        : uninstallText;
 
   const activePreviewText =
     tab === 'terminal'
@@ -117,6 +127,19 @@ export function QuickstartSection({
                   >
                     Manual
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={installTab === 'uninstall'}
+                    onClick={() => setInstallTab('uninstall')}
+                    className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      installTab === 'uninstall'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Uninstall
+                  </button>
                 </div>
               </div>
               <div className="flex items-start justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950 p-3">
@@ -124,13 +147,15 @@ export function QuickstartSection({
                   <code>{activeInstallText}</code>
                 </pre>
                 <CopyButton
-                  text={activeInstallText}
+                  text={installTab === 'uninstall' ? `curl -fsSL ${FIK_RAW_BASE}/uninstall.sh | bash` : activeInstallText}
                   variant="dark"
-                  ariaLabel="Copy install command"
+                  ariaLabel={installTab === 'uninstall' ? 'Copy uninstall command' : 'Copy install command'}
                 />
               </div>
               <p className="text-xs text-slate-500">
-                Requires Node.js 18+ · No sudo needed · Auto-fetches cloudflared to ~/.fik/bin
+                {installTab === 'uninstall'
+                  ? 'Stops any running tunnel and removes ~/.fik and fik shims'
+                  : 'Requires Node.js 18+ · No sudo needed · Auto-fetches cloudflared to ~/.fik/bin'}
               </p>
             </div>
 

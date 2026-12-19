@@ -1,0 +1,1015 @@
+#!/usr/bin/env node
+// fik v1.0.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+// Requires Node.js 18+. Designed for cPanel, Plesk, DirectAdmin, and standard Linux/macOS shells.
+
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
+
+const VERSION = '1.0.0';
+const FIK_DIR = path.join(os.homedir(), '.fik');
+const BIN_DIR = path.join(FIK_DIR, 'bin');
+const STATE_FILE = path.join(FIK_DIR, 'state.json');
+const LOG_FILE = path.join(FIK_DIR, 'fik.log');
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_READ_BYTES = 512 * 1024;
+const MAX_SHELL_OUTPUT = 128 * 1024;
+
+function ensureDirs() {
+  fs.mkdirSync(FIK_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(BIN_DIR, { recursive: true, mode: 0o700 });
+}
+
+function readState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeState(state) {
+  ensureDirs();
+  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  try {
+    fs.chmodSync(STATE_FILE, 0o600);
+  } catch {
+    // Ignore on filesystems that disallow chmod
+  }
+}
+
+function isProcessAlive(pid) {
+  if (!pid || typeof pid !== 'number') return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function killPid(pid) {
+  if (!isProcessAlive(pid)) return;
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && isProcessAlive(pid)) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  if (isProcessAlive(pid)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // Process already exited
+    }
+  }
+}
+
+function stopExistingSession() {
+  const state = readState();
+  if (!state) return false;
+  const hadLive = isProcessAlive(state.tunnelPid) || isProcessAlive(state.serverPid);
+  killPid(state.tunnelPid);
+  killPid(state.serverPid);
+  try {
+    fs.unlinkSync(STATE_FILE);
+  } catch {
+    // Already removed
+  }
+  return hadLive;
+}
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  let command = 'start';
+  const flags = {
+    readOnly: false,
+    noShell: false,
+    noTunnel: false,
+    showKey: false,
+    port: 0,
+    home: os.homedir(),
+    daemon: false,
+    key: '',
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === 'start' || token === 'stop' || token === 'status' || token === 'restart' || token === 'uninstall' || token === 'help' || token === 'serve' || token === 'version') {
+      command = token;
+      continue;
+    }
+    if (token === 'fik') {
+      // Support calling "fik start fik" harmlessly
+      continue;
+    }
+    if (token === '--read-only') flags.readOnly = true;
+    else if (token === '--no-shell') flags.noShell = true;
+    else if (token === '--no-tunnel') flags.noTunnel = true;
+    else if (token === '--show-key') flags.showKey = true;
+    else if (token === '--daemon') flags.daemon = true;
+    else if (token === '--port' && args[i + 1]) {
+      const p = Number(args[++i]);
+      if (!Number.isInteger(p) || p < 0 || p > 65535) {
+        throw new Error('Invalid --port value. Use 0-65535.');
+      }
+      flags.port = p;
+    } else if (token === '--home' && args[i + 1]) {
+      flags.home = path.resolve(args[++i]);
+    } else if (token === '--key' && args[i + 1]) {
+      flags.key = args[++i];
+    } else if (token === '-h' || token === '--help') {
+      command = 'help';
+    } else if (token === '-v' || token === '--version') {
+      command = 'version';
+    } else {
+      throw new Error(`Unknown argument: ${token}. Run "fik help" for usage.`);
+    }
+  }
+
+  return { command, flags };
+}
+
+function sha256(str) {
+  return crypto.createHash('sha256').update(String(str), 'utf8').digest();
+}
+
+function verifyBearer(req, expectedKey) {
+  const auth = req.headers['authorization'] || '';
+  const altKey = req.headers['x-api-key'] || '';
+  let candidate = '';
+  if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
+    candidate = auth.slice(7).trim();
+  } else if (typeof altKey === 'string') {
+    candidate = altKey.trim();
+  }
+  if (!candidate) return false;
+  return crypto.timingSafeEqual(sha256(candidate), sha256(expectedKey));
+}
+
+function resolveConfinedPath(rootDir, userPath = '.') {
+  const realRoot = fs.realpathSync(rootDir);
+  const rel = typeof userPath === 'string' && userPath.length > 0 ? userPath : '.';
+  const candidate = path.resolve(realRoot, rel);
+
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    throw new Error('Path escapes the configured host root directory.');
+  }
+
+  // Verify symlinks for existing paths or nearest existing parent directory
+  let probe = candidate;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (fs.existsSync(probe)) {
+    const realProbe = fs.realpathSync(probe);
+    if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
+      throw new Error('Symlink escapes the configured host root directory.');
+    }
+  }
+
+  return { realRoot, target: candidate };
+}
+
+async function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new Error('Request body exceeds 1 MB limit.'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('Invalid JSON request body.'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data, null, 2);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function getToolDefinitions(config) {
+  const tools = [
+    {
+      name: 'host_info',
+      description: 'Return OS, hostname, Node version, root directory, disk usage, and active permission mode.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    {
+      name: 'fs_list',
+      description: 'List files and directories inside the confined host root.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative path from host root (defaults to ".")' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'fs_read',
+      description: 'Read a UTF-8 file inside the confined host root (capped at 512 KB).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path from host root' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  if (!config.readOnly) {
+    tools.push(
+      {
+        name: 'fs_write',
+        description: 'Create or overwrite a UTF-8 file inside the confined host root.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative file path from host root' },
+            content: { type: 'string', description: 'UTF-8 content to write' },
+          },
+          required: ['path', 'content'],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: 'fs_delete',
+        description: 'Delete a file or directory inside the confined host root.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative file or directory path' },
+            recursive: { type: 'boolean', description: 'Allow deleting non-empty directories' },
+          },
+          required: ['path'],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: 'cpanel_uapi',
+        description: 'Invoke cPanel UAPI directly (domains, SSL, databases, email, cron).',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            module: { type: 'string', description: 'UAPI module name, e.g. DomainInfo' },
+            func: { type: 'string', description: 'UAPI function name, e.g. list_domains' },
+            args: { type: 'object', description: 'Key-value string parameters for UAPI' },
+          },
+          required: ['module', 'func'],
+          additionalProperties: false,
+        },
+      }
+    );
+  }
+
+  if (!config.readOnly && !config.noShell) {
+    tools.push({
+      name: 'shell_exec',
+      description: 'Execute a shell command in the confined host root with timeout and output limits.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Command string to run' },
+          cwd: { type: 'string', description: 'Optional relative subdirectory' },
+          timeoutMs: { type: 'number', description: 'Timeout in ms (default 30000, max 60000)' },
+        },
+        required: ['command'],
+        additionalProperties: false,
+      },
+    });
+  }
+
+  return tools;
+}
+
+async function runHostInfo(config) {
+  let disk = 'unavailable';
+  try {
+    const { stdout } = await execFileAsync('df', ['-h', config.home], { timeout: 5000 });
+    disk = stdout.trim();
+  } catch {
+    // Non-fatal on restricted environments
+  }
+  return {
+    hostname: os.hostname(),
+    platform: os.platform(),
+    arch: os.arch(),
+    release: os.release(),
+    node: process.version,
+    uptimeSeconds: Math.floor(os.uptime()),
+    home: config.home,
+    mode: config.readOnly ? 'read-only' : config.noShell ? 'no-shell' : 'full',
+    disk,
+  };
+}
+
+function runFsList(config, relPath = '.') {
+  const { realRoot, target } = resolveConfinedPath(config.home, relPath);
+  const stat = fs.statSync(target);
+  if (!stat.isDirectory()) {
+    throw new Error('Target path is not a directory.');
+  }
+  const entries = fs.readdirSync(target, { withFileTypes: true }).map((entry) => {
+    const full = path.join(target, entry.name);
+    let size = 0;
+    let mtime = null;
+    try {
+      const s = fs.lstatSync(full);
+      size = s.size;
+      mtime = s.mtime.toISOString();
+    } catch {
+      // Ignore unreadable entries
+    }
+    return {
+      name: entry.name,
+      type: entry.isDirectory() ? 'dir' : entry.isSymbolicLink() ? 'symlink' : 'file',
+      size,
+      mtime,
+    };
+  });
+  return {
+    path: path.relative(realRoot, target) || '.',
+    entries,
+  };
+}
+
+function runFsRead(config, relPath) {
+  if (typeof relPath !== 'string' || !relPath.trim()) {
+    throw new Error('Missing required "path" string.');
+  }
+  const { realRoot, target } = resolveConfinedPath(config.home, relPath);
+  const stat = fs.statSync(target);
+  if (!stat.isFile()) {
+    throw new Error('Target path is not a regular file.');
+  }
+  if (stat.size > MAX_READ_BYTES) {
+    throw new Error(`File exceeds ${MAX_READ_BYTES} byte read limit.`);
+  }
+  return {
+    path: path.relative(realRoot, target),
+    size: stat.size,
+    content: fs.readFileSync(target, 'utf8'),
+  };
+}
+
+function runFsWrite(config, relPath, content) {
+  if (config.readOnly) throw new Error('Server is running in --read-only mode.');
+  if (typeof relPath !== 'string' || !relPath.trim()) {
+    throw new Error('Missing required "path" string.');
+  }
+  if (typeof content !== 'string') {
+    throw new Error('Missing required "content" string.');
+  }
+  if (Buffer.byteLength(content, 'utf8') > MAX_BODY_BYTES) {
+    throw new Error('Content exceeds 1 MB write limit.');
+  }
+  const { realRoot, target } = resolveConfinedPath(config.home, relPath);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content, 'utf8');
+  return {
+    ok: true,
+    path: path.relative(realRoot, target),
+    bytesWritten: Buffer.byteLength(content, 'utf8'),
+  };
+}
+
+function runFsDelete(config, relPath, recursive = false) {
+  if (config.readOnly) throw new Error('Server is running in --read-only mode.');
+  if (typeof relPath !== 'string' || !relPath.trim()) {
+    throw new Error('Missing required "path" string.');
+  }
+  const { realRoot, target } = resolveConfinedPath(config.home, relPath);
+  if (target === realRoot) {
+    throw new Error('Refusing to delete the configured host root directory.');
+  }
+  if (!fs.existsSync(target)) {
+    throw new Error('Path does not exist.');
+  }
+  fs.rmSync(target, { recursive: Boolean(recursive), force: false });
+  return { ok: true, deleted: path.relative(realRoot, target) };
+}
+
+async function runCpanelUapi(config, moduleName, funcName, argsObj = {}) {
+  if (config.readOnly) throw new Error('Server is running in --read-only mode.');
+  if (typeof moduleName !== 'string' || !/^[A-Za-z0-9_]+$/.test(moduleName)) {
+    throw new Error('Invalid cPanel UAPI module name.');
+  }
+  if (typeof funcName !== 'string' || !/^[A-Za-z0-9_]+$/.test(funcName)) {
+    throw new Error('Invalid cPanel UAPI function name.');
+  }
+  const argv = ['--output=json', moduleName, funcName];
+  if (argsObj && typeof argsObj === 'object' && !Array.isArray(argsObj)) {
+    for (const [k, v] of Object.entries(argsObj)) {
+      if (!/^[A-Za-z0-9_.-]+$/.test(k)) {
+        throw new Error(`Invalid UAPI parameter key: ${k}`);
+      }
+      argv.push(`${k}=${String(v)}`);
+    }
+  }
+  const uapiBin = fs.existsSync('/usr/bin/uapi') ? '/usr/bin/uapi' : 'uapi';
+  const { stdout, stderr } = await execFileAsync(uapiBin, argv, {
+    timeout: 20000,
+    maxBuffer: MAX_SHELL_OUTPUT,
+    cwd: config.home,
+  });
+  let parsed = null;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    parsed = stdout;
+  }
+  return { ok: true, result: parsed, stderr: stderr.trim() || undefined };
+}
+
+async function runShellExec(config, command, relCwd = '.', timeoutMs = 30000) {
+  if (config.readOnly || config.noShell) {
+    throw new Error('shell_exec is disabled in the current mode.');
+  }
+  if (typeof command !== 'string' || !command.trim()) {
+    throw new Error('Missing required "command" string.');
+  }
+  if (command.length > 4000) {
+    throw new Error('Command exceeds 4000 character limit.');
+  }
+  const { target: cwd } = resolveConfinedPath(config.home, relCwd);
+  const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 30000, 1000), 60000);
+
+  return new Promise((resolve) => {
+    const child = spawn('/bin/sh', ['-c', command], {
+      cwd,
+      shell: false,
+      env: {
+        ...process.env,
+        HOME: config.home,
+      },
+    });
+    let stdout = '';
+    let stderr = '';
+    let truncated = false;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, clampedTimeout);
+
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < MAX_SHELL_OUTPUT) {
+        stdout += chunk.toString('utf8').slice(0, MAX_SHELL_OUTPUT - stdout.length);
+      } else {
+        truncated = true;
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < MAX_SHELL_OUTPUT) {
+        stderr += chunk.toString('utf8').slice(0, MAX_SHELL_OUTPUT - stderr.length);
+      } else {
+        truncated = true;
+      }
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: err.message });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        ok: code === 0 && !timedOut,
+        exitCode: code,
+        timedOut,
+        truncated,
+        stdout,
+        stderr,
+      });
+    });
+  });
+}
+
+async function executeTool(config, name, args = {}) {
+  switch (name) {
+    case 'host_info':
+      return runHostInfo(config);
+    case 'fs_list':
+      return runFsList(config, args.path);
+    case 'fs_read':
+      return runFsRead(config, args.path);
+    case 'fs_write':
+      return runFsWrite(config, args.path, args.content);
+    case 'fs_delete':
+      return runFsDelete(config, args.path, args.recursive);
+    case 'cpanel_uapi':
+      return runCpanelUapi(config, args.module, args.func, args.args);
+    case 'shell_exec':
+      return runShellExec(config, args.command, args.cwd, args.timeoutMs);
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+async function handleMcpRpc(config, payload) {
+  if (!payload || typeof payload !== 'object' || payload.jsonrpc !== '2.0') {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request.' } };
+  }
+  const { id = null, method, params = {} } = payload;
+
+  try {
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2025-03-26',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'fik-host', version: VERSION },
+        },
+      };
+    }
+    if (method === 'notifications/initialized') {
+      return null;
+    }
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+    if (method === 'tools/list') {
+      return { jsonrpc: '2.0', id, result: { tools: getToolDefinitions(config) } };
+    }
+    if (method === 'tools/call') {
+      const result = await executeTool(config, params.name, params.arguments || {});
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        },
+      };
+    }
+    return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+  } catch (err) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+      },
+    };
+  }
+}
+
+function createServer(config) {
+  return http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = parsedUrl.pathname;
+
+    if (pathname === '/health' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, service: 'fik' });
+    }
+
+    if (!verifyBearer(req, config.apiKey)) {
+      return sendJson(res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <api_key>.' });
+    }
+
+    try {
+      if (pathname === '/mcp') {
+        if (req.method === 'GET') {
+          return sendJson(res, 200, {
+            name: 'fik-host',
+            version: VERSION,
+            transport: 'streamable-http',
+            tools: getToolDefinitions(config).map((t) => t.name),
+          });
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const reply = await handleMcpRpc(config, body);
+          if (reply === null) {
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+          return sendJson(res, 200, reply);
+        }
+        return sendJson(res, 405, { error: 'Use POST for MCP JSON-RPC requests.' });
+      }
+
+      if (pathname === '/api/v1/host/info' && req.method === 'GET') {
+        return sendJson(res, 200, await runHostInfo(config));
+      }
+      if (pathname === '/api/v1/fs/list' && req.method === 'GET') {
+        return sendJson(res, 200, runFsList(config, parsedUrl.searchParams.get('path') || '.'));
+      }
+      if (pathname === '/api/v1/fs/read' && req.method === 'GET') {
+        return sendJson(res, 200, runFsRead(config, parsedUrl.searchParams.get('path') || ''));
+      }
+      if (pathname === '/api/v1/fs/write' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, runFsWrite(config, body.path, body.content));
+      }
+      if (pathname === '/api/v1/fs/delete' && req.method === 'DELETE') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, runFsDelete(config, body.path || parsedUrl.searchParams.get('path'), body.recursive));
+      }
+      if (pathname === '/api/v1/cpanel/uapi' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, await runCpanelUapi(config, body.module, body.func, body.args));
+      }
+      if (pathname === '/api/v1/shell/exec' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, await runShellExec(config, body.command, body.cwd, body.timeoutMs));
+      }
+
+      return sendJson(res, 404, { error: 'Not found.' });
+    } catch (err) {
+      return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+}
+
+async function resolveCloudflared() {
+  try {
+    await execFileAsync('cloudflared', ['--version'], { timeout: 4000 });
+    return 'cloudflared';
+  } catch {
+    // Check local ~/.fik/bin/cloudflared
+  }
+  const localBin = path.join(BIN_DIR, 'cloudflared');
+  if (fs.existsSync(localBin)) return localBin;
+
+  const platform = os.platform();
+  const arch = os.arch();
+  let asset = '';
+  if (platform === 'linux' && arch === 'x64') asset = 'cloudflared-linux-amd64';
+  else if (platform === 'linux' && arch === 'arm64') asset = 'cloudflared-linux-arm64';
+  else if (platform === 'darwin' && arch === 'arm64') asset = 'cloudflared-darwin-arm64.tgz';
+  else if (platform === 'darwin' && arch === 'x64') asset = 'cloudflared-darwin-amd64.tgz';
+  else {
+    throw new Error(`Unsupported platform (${platform}/${arch}). Install cloudflared manually.`);
+  }
+
+  ensureDirs();
+  const downloadUrl = `https://github.com/cloudflare/cloudflared/releases/latest/download/${asset}`;
+  console.log('[fik] cloudflared not found. Downloading binary to ~/.fik/bin/...');
+  if (asset.endsWith('.tgz')) {
+    const tgzPath = path.join(BIN_DIR, asset);
+    await execFileAsync('curl', ['-fsSL', downloadUrl, '-o', tgzPath], { timeout: 120000 });
+    await execFileAsync('tar', ['-xzf', tgzPath, '-C', BIN_DIR], { timeout: 30000 });
+    fs.unlinkSync(tgzPath);
+  } else {
+    await execFileAsync('curl', ['-fsSL', downloadUrl, '-o', localBin], { timeout: 120000 });
+  }
+  fs.chmodSync(localBin, 0o755);
+  return localBin;
+}
+
+function startTunnel(cloudflaredBin, localPort) {
+  return new Promise((resolve, reject) => {
+    const logStream = fs.openSync(LOG_FILE, 'a', 0o600);
+    const child = spawn(
+      cloudflaredBin,
+      ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${localPort}`],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      }
+    );
+
+    let settled = false;
+    let outputBuf = '';
+    const urlRegex = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+
+    const onData = (chunk) => {
+      const text = chunk.toString('utf8');
+      try {
+        fs.writeSync(logStream, text);
+      } catch {
+        // Ignore log write failure
+      }
+      if (!settled) {
+        outputBuf += text;
+        const match = outputBuf.match(urlRegex);
+        if (match) {
+          settled = true;
+          clearTimeout(timer);
+          child.stdout.destroy();
+          child.stderr.destroy();
+          try {
+            fs.closeSync(logStream);
+          } catch {
+            // Ignore close failure
+          }
+          child.unref();
+          resolve({ tunnelUrl: match[0], tunnelPid: child.pid });
+        }
+      }
+    };
+
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        killPid(child.pid);
+        reject(new Error('Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/fik.log'));
+      }
+    }, 30000);
+
+    child.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+    child.on('exit', (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`cloudflared exited early (code ${code}). Check ~/.fik/fik.log`));
+      }
+    });
+  });
+}
+
+function printBanner(state) {
+  const border = '--------------------------------------------------------------------';
+  const mcpConfig = {
+    mcpServers: {
+      'fik-host': {
+        type: 'http',
+        url: state.mcpUrl,
+        headers: {
+          Authorization: `Bearer ${state.apiKey}`,
+        },
+      },
+    },
+  };
+  console.log('');
+  console.log(border);
+  console.log('fik is live. Paste this into your AI agent to install the MCP:');
+  console.log(border);
+  console.log(`MCP URL:  ${state.mcpUrl}`);
+  console.log(`API URL:  ${state.apiUrl}`);
+  console.log(`API Key:  ${state.apiKey}`);
+  console.log(`Header:   Authorization: Bearer ${state.apiKey}`);
+  console.log(`Mode:     ${state.mode}  |  Root: ${state.home}`);
+  console.log('');
+  console.log('Agent Config (JSON):');
+  console.log(JSON.stringify(mcpConfig, null, 2));
+  console.log(border);
+  console.log('Link expired? Just run `start fik` again for a new key & tunnel.');
+  console.log('Stop anytime with: fik stop   |   Check status with: fik status');
+  console.log('');
+}
+
+async function runServeDaemon(flags) {
+  const apiKey = flags.key || `fik_${crypto.randomBytes(24).toString('base64url')}`;
+  const config = {
+    apiKey,
+    readOnly: flags.readOnly,
+    noShell: flags.noShell,
+    home: flags.home,
+  };
+  const server = createServer(config);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(flags.port, '127.0.0.1', resolve);
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : flags.port;
+  process.stdout.write(JSON.stringify({ ready: true, port: actualPort, pid: process.pid }) + '\n');
+}
+
+async function runStart(flags) {
+  ensureDirs();
+  const stopped = stopExistingSession();
+  if (stopped) {
+    console.log('[fik] Stopped previous session.');
+  }
+
+  const apiKey = `fik_${crypto.randomBytes(24).toString('base64url')}`;
+  const mode = flags.readOnly ? 'read-only' : flags.noShell ? 'no-shell' : 'full';
+  const scriptPath = fileURLToPath(import.meta.url);
+  const childArgs = [scriptPath, 'serve', '--port', String(flags.port), '--home', flags.home, '--key', apiKey];
+  if (flags.readOnly) childArgs.push('--read-only');
+  if (flags.noShell) childArgs.push('--no-shell');
+
+  const logFd = fs.openSync(LOG_FILE, 'a', 0o600);
+  const serverChild = spawn(process.execPath, childArgs, {
+    detached: true,
+    stdio: ['ignore', 'pipe', logFd],
+  });
+
+  const serverInfo = await new Promise((resolve, reject) => {
+    let buf = '';
+    const timer = setTimeout(() => {
+      killPid(serverChild.pid);
+      reject(new Error('Timed out starting local fik API/MCP server.'));
+    }, 10000);
+    serverChild.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl >= 0) {
+        clearTimeout(timer);
+        serverChild.stdout.destroy();
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // Ignore close failure
+        }
+        try {
+          resolve(JSON.parse(buf.slice(0, nl)));
+        } catch (err) {
+          reject(err);
+        }
+      }
+    });
+    serverChild.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    serverChild.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Server exited early with code ${code}. Check ~/.fik/fik.log`));
+    });
+  });
+  serverChild.unref();
+
+  console.log(`[fik] Local API + MCP server running on http://127.0.0.1:${serverInfo.port}`);
+
+  let tunnelUrl = `http://127.0.0.1:${serverInfo.port}`;
+  let tunnelPid = null;
+  if (!flags.noTunnel) {
+    const cloudflaredBin = await resolveCloudflared();
+    console.log('[fik] Opening temporary Cloudflare quick tunnel...');
+    const tunnel = await startTunnel(cloudflaredBin, serverInfo.port);
+    tunnelUrl = tunnel.tunnelUrl;
+    tunnelPid = tunnel.tunnelPid;
+  }
+
+  const state = {
+    version: VERSION,
+    serverPid: serverInfo.pid,
+    tunnelPid,
+    port: serverInfo.port,
+    home: flags.home,
+    mode,
+    tunnelUrl,
+    mcpUrl: `${tunnelUrl}/mcp`,
+    apiUrl: `${tunnelUrl}/api/v1`,
+    apiKey,
+    startedAt: new Date().toISOString(),
+  };
+  writeState(state);
+  printBanner(state);
+}
+
+function printHelp() {
+  console.log(`fik v${VERSION} - Instant MCP + REST API bridge for your web host
+Repo: https://github.com/Andijabir/Fik
+
+Usage:
+  start fik [options]     Start (or restart with new key & tunnel)
+  fik start [options]     Same as "start fik"
+  fik restart [options]   Rotate API key and open a fresh tunnel
+  fik stop                Stop running server and tunnel
+  fik status [--show-key] Check active tunnel status
+  uninstall fik           Stop fik and remove CLI files and state
+  fik uninstall           Same as "uninstall fik"
+  fik version             Print version
+
+Options:
+  --read-only             Only allow host_info, fs_list, and fs_read
+  --no-shell              Allow files & cPanel UAPI, disable shell_exec
+  --port <number>         Bind local server to a specific port on 127.0.0.1
+  --home <dir>            Confine file operations to <dir> (default: $HOME)
+  --no-tunnel             Run local API + MCP server without Cloudflare Tunnel
+`);
+}
+
+function removeFileIfMatches(filePath, marker) {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    if (marker) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      if (!content.includes(marker)) return false;
+    }
+    fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function runUninstall() {
+  const hadLive = stopExistingSession();
+  if (hadLive) {
+    console.log('[fik] Stopped running server and tunnel.');
+  }
+  const binDir = path.join(os.homedir(), '.local', 'bin');
+  const scriptPath = fileURLToPath(import.meta.url);
+  if (fs.existsSync(FIK_DIR)) {
+    fs.rmSync(FIK_DIR, { recursive: true, force: true });
+    console.log(`[fik] Removed ${FIK_DIR}`);
+  }
+  if (removeFileIfMatches(path.join(binDir, 'start'), '# fik-start-shim')) {
+    console.log(`[fik] Removed ${path.join(binDir, 'start')}`);
+  }
+  if (removeFileIfMatches(path.join(binDir, 'uninstall'), '# fik-uninstall-shim')) {
+    console.log(`[fik] Removed ${path.join(binDir, 'uninstall')}`);
+  }
+  if (removeFileIfMatches(path.join(binDir, 'fik'), null)) {
+    console.log(`[fik] Removed ${path.join(binDir, 'fik')}`);
+  } else if (path.basename(scriptPath) === 'fik' || path.basename(scriptPath) === 'fik.mjs') {
+    removeFileIfMatches(scriptPath, null);
+  }
+  console.log('[fik] Uninstalled cleanly.');
+}
+
+async function main() {
+  const { command, flags } = parseArgs(process.argv);
+  if (command === 'version') {
+    console.log(`fik v${VERSION}`);
+    return;
+  }
+  if (command === 'help') {
+    printHelp();
+    return;
+  }
+  if (command === 'serve') {
+    await runServeDaemon(flags);
+    return;
+  }
+  if (command === 'stop') {
+    const hadLive = stopExistingSession();
+    console.log(hadLive ? '[fik] Stopped running server and tunnel.' : '[fik] No active session found.');
+    return;
+  }
+  if (command === 'uninstall') {
+    runUninstall();
+    return;
+  }
+  if (command === 'status') {
+    const state = readState();
+    if (!state || !isProcessAlive(state.serverPid)) {
+      console.log('[fik] Not running. Run "start fik" to spin up a new API + MCP tunnel.');
+      process.exitCode = 1;
+      return;
+    }
+    const tunnelLive = state.tunnelPid ? isProcessAlive(state.tunnelPid) : false;
+    console.log(`[fik] Running (mode: ${state.mode}, root: ${state.home})`);
+    console.log(`      MCP URL: ${state.mcpUrl}`);
+    console.log(`      API URL: ${state.apiUrl}`);
+    console.log(`      Tunnel:  ${tunnelLive ? 'active' : state.tunnelPid ? 'down (run "start fik" to renew)' : 'local-only'}`);
+    console.log(`      Started: ${state.startedAt}`);
+    if (flags.showKey) {
+      console.log(`      API Key: ${state.apiKey}`);
+    } else {
+      console.log('      API Key: (hidden — pass --show-key to display)');
+    }
+    return;
+  }
+  await runStart(flags);
+}
+
+main().catch((err) => {
+  console.error(`[fik] Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+});

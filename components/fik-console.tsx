@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { Download } from 'lucide-react';
 import { motion, MotionConfig } from 'motion/react';
 import {
+  FIK_REPO_URL,
   FIK_VERSION,
   buildStartCommand,
   generatePreviewBundle,
@@ -16,10 +17,11 @@ import { SourceSection } from './source-section';
 import { TesterSection } from './tester-section';
 
 interface FikConsoleProps {
-  origin: string;
   cliScript: string;
   installScript: string;
+  uninstallScript: string;
   shimScript: string;
+  uninstallShimScript: string;
   initialBundle: AgentConfigBundle;
 }
 
@@ -31,10 +33,11 @@ const DEFAULT_FLAGS: FikFlags = {
 };
 
 export function FikConsole({
-  origin,
   cliScript,
   installScript,
+  uninstallScript,
   shimScript,
+  uninstallShimScript,
   initialBundle,
 }: FikConsoleProps) {
   const [flags, setFlags] = useState<FikFlags>(DEFAULT_FLAGS);
@@ -94,6 +97,14 @@ export function FikConsole({
               >
                 Live Test
               </a>
+              <a
+                href={FIK_REPO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="whitespace-nowrap shrink-0 hover:text-slate-900 hover:underline underline-offset-4 transition-colors"
+              >
+                GitHub
+              </a>
             </nav>
 
             <a
@@ -113,7 +124,6 @@ export function FikConsole({
           transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
         >
           <QuickstartSection
-            origin={origin}
             flags={flags}
             onFlagsChange={handleFlagsChange}
             bundle={bundle}
@@ -123,15 +133,30 @@ export function FikConsole({
           <SourceSection
             cliScript={cliScript}
             installScript={installScript}
+            uninstallScript={uninstallScript}
             shimScript={shimScript}
+            uninstallShimScript={uninstallShimScript}
           />
           <TesterSection flags={flags} />
         </motion.main>
 
         <footer className="border-t border-slate-200 bg-white">
           <div className="mx-auto flex max-w-[1200px] flex-col items-start justify-between gap-2 px-4 py-6 text-xs text-slate-500 sm:flex-row sm:items-center sm:px-6">
-            <span>fik v{FIK_VERSION} · Stop with <code className="font-mono text-slate-700">fik stop</code> · Status with <code className="font-mono text-slate-700">fik status</code></span>
-            <span>Binds strictly to 127.0.0.1 · Fresh Bearer key on every <code className="font-mono text-slate-700">start fik</code></span>
+            <span>
+              fik v{FIK_VERSION} ·{' '}
+              <a
+                href={FIK_REPO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline underline-offset-2 hover:text-slate-800"
+              >
+                github.com/Andijabir/Fik
+              </a>
+            </span>
+            <span>
+              Stop with <code className="font-mono text-slate-700">fik stop</code> · Uninstall with{' '}
+              <code className="font-mono text-slate-700">uninstall fik</code>
+            </span>
           </div>
         </footer>
       </div>

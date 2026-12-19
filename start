@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+# fik-start-shim - lets "start fik [flags]" work directly on any host terminal.
+if [ "${1:-}" = "fik" ]; then
+  shift
+  exec "${HOME}/.local/bin/fik" start "$@"
+fi
+
+if [ -x /usr/bin/start ]; then
+  exec /usr/bin/start "$@"
+fi
+
+echo "Usage: start fik [--read-only] [--no-shell] [--port N] [--home DIR]"
+exit 1

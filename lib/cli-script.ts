@@ -1,4 +1,4 @@
-import { FIK_VERSION, sanitizeOrigin } from './fik-spec';
+import { FIK_RAW_BASE, FIK_REPO_URL, FIK_VERSION, sanitizeOrigin } from './fik-spec';
 
 export function buildFikCliScript(): string {
   return `#!/usr/bin/env node
@@ -108,7 +108,7 @@ function parseArgs(argv) {
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
-    if (token === 'start' || token === 'stop' || token === 'status' || token === 'restart' || token === 'help' || token === 'serve' || token === 'version') {
+    if (token === 'start' || token === 'stop' || token === 'status' || token === 'restart' || token === 'uninstall' || token === 'help' || token === 'serve' || token === 'version') {
       command = token;
       continue;
     }
@@ -730,6 +730,13 @@ function startTunnel(cloudflaredBin, localPort) {
         if (match) {
           settled = true;
           clearTimeout(timer);
+          child.stdout.destroy();
+          child.stderr.destroy();
+          try {
+            fs.closeSync(logStream);
+          } catch {
+            // Ignore close failure
+          }
           child.unref();
           resolve({ tunnelUrl: match[0], tunnelPid: child.pid });
         }
@@ -844,6 +851,12 @@ async function runStart(flags) {
       const nl = buf.indexOf('\\n');
       if (nl >= 0) {
         clearTimeout(timer);
+        serverChild.stdout.destroy();
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // Ignore close failure
+        }
         try {
           resolve(JSON.parse(buf.slice(0, nl)));
         } catch (err) {
@@ -893,6 +906,7 @@ async function runStart(flags) {
 
 function printHelp() {
   console.log(\`fik v\${VERSION} - Instant MCP + REST API bridge for your web host
+Repo: ${FIK_REPO_URL}
 
 Usage:
   start fik [options]     Start (or restart with new key & tunnel)
@@ -900,6 +914,8 @@ Usage:
   fik restart [options]   Rotate API key and open a fresh tunnel
   fik stop                Stop running server and tunnel
   fik status [--show-key] Check active tunnel status
+  uninstall fik           Stop fik and remove CLI files and state
+  fik uninstall           Same as "uninstall fik"
   fik version             Print version
 
 Options:
@@ -909,6 +925,45 @@ Options:
   --home <dir>            Confine file operations to <dir> (default: $HOME)
   --no-tunnel             Run local API + MCP server without Cloudflare Tunnel
 \`);
+}
+
+function removeFileIfMatches(filePath, marker) {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    if (marker) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      if (!content.includes(marker)) return false;
+    }
+    fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function runUninstall() {
+  const hadLive = stopExistingSession();
+  if (hadLive) {
+    console.log('[fik] Stopped running server and tunnel.');
+  }
+  const binDir = path.join(os.homedir(), '.local', 'bin');
+  const scriptPath = fileURLToPath(import.meta.url);
+  if (fs.existsSync(FIK_DIR)) {
+    fs.rmSync(FIK_DIR, { recursive: true, force: true });
+    console.log(\`[fik] Removed \${FIK_DIR}\`);
+  }
+  if (removeFileIfMatches(path.join(binDir, 'start'), '# fik-start-shim')) {
+    console.log(\`[fik] Removed \${path.join(binDir, 'start')}\`);
+  }
+  if (removeFileIfMatches(path.join(binDir, 'uninstall'), '# fik-uninstall-shim')) {
+    console.log(\`[fik] Removed \${path.join(binDir, 'uninstall')}\`);
+  }
+  if (removeFileIfMatches(path.join(binDir, 'fik'), null)) {
+    console.log(\`[fik] Removed \${path.join(binDir, 'fik')}\`);
+  } else if (path.basename(scriptPath) === 'fik' || path.basename(scriptPath) === 'fik.mjs') {
+    removeFileIfMatches(scriptPath, null);
+  }
+  console.log('[fik] Uninstalled cleanly.');
 }
 
 async function main() {
@@ -928,6 +983,10 @@ async function main() {
   if (command === 'stop') {
     const hadLive = stopExistingSession();
     console.log(hadLive ? '[fik] Stopped running server and tunnel.' : '[fik] No active session found.');
+    return;
+  }
+  if (command === 'uninstall') {
+    runUninstall();
     return;
   }
   if (command === 'status') {
@@ -962,10 +1021,10 @@ main().catch((err) => {
 
 export function buildStartShimScript(): string {
   return `#!/usr/bin/env sh
-# Lightweight shim so "start fik [flags]" works directly on any host terminal.
-if [ "$1" = "fik" ]; then
+# fik-start-shim - lets "start fik [flags]" work directly on any host terminal.
+if [ "\${1:-}" = "fik" ]; then
   shift
-  exec "$HOME/.local/bin/fik" start "$@"
+  exec "\${HOME}/.local/bin/fik" start "$@"
 fi
 
 if [ -x /usr/bin/start ]; then
@@ -977,37 +1036,97 @@ exit 1
 `;
 }
 
-export function buildInstallScript(rawOrigin: string): string {
-  const origin = sanitizeOrigin(rawOrigin);
+export function buildUninstallShimScript(): string {
+  return `#!/usr/bin/env sh
+# fik-uninstall-shim - lets "uninstall fik" work directly on any host terminal.
+if [ "\${1:-}" = "fik" ]; then
+  shift
+  exec "\${HOME}/.local/bin/fik" uninstall "$@"
+fi
+
+if [ -x /usr/bin/uninstall ]; then
+  exec /usr/bin/uninstall "$@"
+fi
+
+echo "Usage: uninstall fik"
+exit 1
+`;
+}
+
+export function buildInstallScript(rawBase: string = FIK_RAW_BASE): string {
+  const safeBase = sanitizeOrigin(rawBase) === 'https://example.com' ? FIK_RAW_BASE : rawBase.replace(/\/+$/, '');
+  const baseUrl = /^https?:\/\/[a-zA-Z0-9.-]+(:\d{1,5})?(\/[a-zA-Z0-9_./-]*)?$/.test(safeBase)
+    ? safeBase
+    : FIK_RAW_BASE;
+
   return `#!/usr/bin/env bash
 set -euo pipefail
 
-BIN_DIR="\${HOME}/.local/bin"
-FIK_URL="${origin}/api/cli"
-SHIM_URL="${origin}/api/start-shim"
+HOME_DIR="\${HOME:-$(cd ~ && pwd)}"
+BIN_DIR="\${HOME_DIR}/.local/bin"
+BASE_URL="\${FIK_BASE_URL:-${baseUrl}}"
+
+FIK_URL="\${BASE_URL}/fik.mjs"
+START_URL="\${BASE_URL}/start"
+UNINSTALL_URL="\${BASE_URL}/uninstall"
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    echo "[fik] Either curl or wget is required to install fik." >&2
+    exit 1
+  fi
+}
 
 if ! command -v node >/dev/null 2>&1; then
   echo "[fik] Node.js 18+ is required. Install Node.js via cPanel Setup Node.js App or nvm first." >&2
   exit 1
 fi
 
-NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo "0")
 if [ "\${NODE_MAJOR}" -lt 18 ]; then
   echo "[fik] Found Node.js v\${NODE_MAJOR}. Please upgrade to Node.js 18 or newer." >&2
   exit 1
 fi
 
 mkdir -p "\${BIN_DIR}"
-curl -fsSL "\${FIK_URL}" -o "\${BIN_DIR}/fik"
-chmod 755 "\${BIN_DIR}/fik"
+TMP_DIR="$(mktemp -d "\${BIN_DIR}/.fik-install.XXXXXX")"
+trap 'rm -rf "\${TMP_DIR}"' EXIT
 
-curl -fsSL "\${SHIM_URL}" -o "\${BIN_DIR}/start"
-chmod 755 "\${BIN_DIR}/start"
+echo "[fik] Downloading from \${BASE_URL}..."
+download_file "\${FIK_URL}" "\${TMP_DIR}/fik"
+download_file "\${START_URL}" "\${TMP_DIR}/start"
+download_file "\${UNINSTALL_URL}" "\${TMP_DIR}/uninstall"
+
+# Guard against HTML error pages or auth redirects
+if ! head -n 1 "\${TMP_DIR}/fik" | grep -q '^#!/usr/bin/env node'; then
+  echo "[fik] Downloaded file is not a valid fik CLI script (got HTML or unexpected response)." >&2
+  echo "[fik] Check that \${FIK_URL} is reachable and returns raw JavaScript." >&2
+  exit 1
+fi
+if ! grep -q '# fik-start-shim' "\${TMP_DIR}/start"; then
+  echo "[fik] Downloaded start shim is invalid from \${START_URL}." >&2
+  exit 1
+fi
+if ! grep -q '# fik-uninstall-shim' "\${TMP_DIR}/uninstall"; then
+  echo "[fik] Downloaded uninstall shim is invalid from \${UNINSTALL_URL}." >&2
+  exit 1
+fi
+
+chmod 755 "\${TMP_DIR}/fik" "\${TMP_DIR}/start" "\${TMP_DIR}/uninstall"
+mv -f "\${TMP_DIR}/fik" "\${BIN_DIR}/fik"
+mv -f "\${TMP_DIR}/start" "\${BIN_DIR}/start"
+mv -f "\${TMP_DIR}/uninstall" "\${BIN_DIR}/uninstall"
 
 case ":\${PATH}:" in
   *":\${BIN_DIR}:"*) ;;
   *)
-    for rc in "\${HOME}/.bashrc" "\${HOME}/.zshrc" "\${HOME}/.profile"; do
+    for rc in "\${HOME_DIR}/.bashrc" "\${HOME_DIR}/.bash_profile" "\${HOME_DIR}/.zshrc" "\${HOME_DIR}/.profile"; do
       if [ -f "\${rc}" ] && ! grep -q '\.local/bin' "\${rc}"; then
         printf '\\nexport PATH="$HOME/.local/bin:$PATH"\\n' >> "\${rc}"
       fi
@@ -1020,7 +1139,61 @@ esac
 
 echo ""
 echo "Installed fik to \${BIN_DIR}/fik"
-echo "Run it now:"
-echo "  start fik"
+echo "Repo: ${FIK_REPO_URL}"
+echo ""
+echo "Start (or renew tunnel):  start fik"
+echo "Stop active session:      fik stop"
+echo "Uninstall anytime:        uninstall fik"
+`;
+}
+
+export function buildUninstallScript(): string {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+HOME_DIR="\${HOME:-$(cd ~ && pwd)}"
+BIN_DIR="\${HOME_DIR}/.local/bin"
+FIK_DIR="\${HOME_DIR}/.fik"
+
+if [ -x "\${BIN_DIR}/fik" ]; then
+  "\${BIN_DIR}/fik" uninstall
+  exit 0
+fi
+
+if [ -f "\${FIK_DIR}/state.json" ] && command -v node >/dev/null 2>&1; then
+  node -e "
+    const fs = require('node:fs');
+    try {
+      const s = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+      for (const pid of [s.tunnelPid, s.serverPid]) {
+        if (typeof pid === 'number' && pid > 0) {
+          try { process.kill(pid, 'SIGTERM'); } catch {}
+        }
+      }
+    } catch {}
+  " "\${FIK_DIR}/state.json" || true
+fi
+
+if [ -d "\${FIK_DIR}" ]; then
+  rm -rf "\${FIK_DIR}"
+  echo "[fik] Removed \${FIK_DIR}"
+fi
+
+if [ -f "\${BIN_DIR}/start" ] && grep -q '# fik-start-shim' "\${BIN_DIR}/start"; then
+  rm -f "\${BIN_DIR}/start"
+  echo "[fik] Removed \${BIN_DIR}/start"
+fi
+
+if [ -f "\${BIN_DIR}/uninstall" ] && grep -q '# fik-uninstall-shim' "\${BIN_DIR}/uninstall"; then
+  rm -f "\${BIN_DIR}/uninstall"
+  echo "[fik] Removed \${BIN_DIR}/uninstall"
+fi
+
+if [ -f "\${BIN_DIR}/fik" ]; then
+  rm -f "\${BIN_DIR}/fik"
+  echo "[fik] Removed \${BIN_DIR}/fik"
+fi
+
+echo "[fik] Uninstalled cleanly."
 `;
 }

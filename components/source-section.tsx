@@ -4,18 +4,22 @@ import { useState } from 'react';
 import { Download } from 'lucide-react';
 import { CopyButton } from './copy-button';
 
-type SourceTab = 'cli' | 'install' | 'shim';
+type SourceTab = 'cli' | 'install' | 'uninstall' | 'start' | 'uninstall-shim';
 
 interface SourceSectionProps {
   cliScript: string;
   installScript: string;
+  uninstallScript: string;
   shimScript: string;
+  uninstallShimScript: string;
 }
 
 export function SourceSection({
   cliScript,
   installScript,
+  uninstallScript,
   shimScript,
+  uninstallShimScript,
 }: SourceSectionProps) {
   const [tab, setTab] = useState<SourceTab>('cli');
 
@@ -30,16 +34,30 @@ export function SourceSection({
       : tab === 'install'
         ? {
             filename: 'install.sh',
-            note: 'POSIX installer putting fik and start shim into ~/.local/bin',
+            note: 'POSIX installer putting fik, start, and uninstall into ~/.local/bin',
             content: installScript,
             downloadHref: '/api/install.sh',
           }
-        : {
-            filename: 'start',
-            note: 'Lightweight wrapper allowing "start fik" in the host shell',
-            content: shimScript,
-            downloadHref: '/api/start-shim',
-          };
+        : tab === 'uninstall'
+          ? {
+              filename: 'uninstall.sh',
+              note: 'One-line uninstaller stopping active sessions and removing fik files',
+              content: uninstallScript,
+              downloadHref: '/api/uninstall.sh',
+            }
+          : tab === 'start'
+            ? {
+                filename: 'start',
+                note: 'Lightweight wrapper allowing "start fik" in the host shell',
+                content: shimScript,
+                downloadHref: '/api/start-shim',
+              }
+            : {
+                filename: 'uninstall',
+                note: 'Lightweight wrapper allowing "uninstall fik" in the host shell',
+                content: uninstallShimScript,
+                downloadHref: '/api/uninstall-shim',
+              };
 
   const lineCount = active.content.split('\n').length;
 
@@ -59,13 +77,15 @@ export function SourceSection({
           <div
             role="tablist"
             aria-label="Source file"
-            className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 p-0.5"
+            className="flex flex-wrap items-center rounded-md border border-slate-200 bg-slate-100 p-0.5"
           >
             {(
               [
                 ['cli', 'fik.mjs'],
                 ['install', 'install.sh'],
-                ['shim', 'start shim'],
+                ['uninstall', 'uninstall.sh'],
+                ['start', 'start'],
+                ['uninstall-shim', 'uninstall'],
               ] as const
             ).map(([key, label]) => (
               <button

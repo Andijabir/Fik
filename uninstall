@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+# fik-uninstall-shim - lets "uninstall fik" work directly on any host terminal.
+if [ "${1:-}" = "fik" ]; then
+  shift
+  exec "${HOME}/.local/bin/fik" uninstall "$@"
+fi
+
+if [ -x /usr/bin/uninstall ]; then
+  exec /usr/bin/uninstall "$@"
+fi
+
+echo "Usage: uninstall fik"
+exit 1

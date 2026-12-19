@@ -20,6 +20,8 @@ export interface FikToolSpec {
 }
 
 export const FIK_VERSION = '1.0.0';
+export const FIK_REPO_URL = 'https://github.com/Andijabir/Fik';
+export const FIK_RAW_BASE = 'https://raw.githubusercontent.com/Andijabir/Fik/main';
 
 export const FIK_TOOLS: FikToolSpec[] = [
   {
