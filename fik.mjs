@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -662,15 +664,76 @@ function createServer(config) {
   });
 }
 
+async function downloadWithFetch(url, dest) {
+  const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(180000) });
+  if (!res.ok || !res.body) {
+    throw new Error(`HTTP ${res.status} ${res.statusText} from ${res.url || url}`);
+  }
+  const out = fs.createWriteStream(dest);
+  await pipeline(Readable.fromWeb(res.body), out);
+}
+
+async function downloadBinary(url, dest) {
+  const errors = [];
+
+  try {
+    await downloadWithFetch(url, dest);
+    return;
+  } catch (err) {
+    errors.push(`fetch: ${err instanceof Error ? err.message : String(err)}`);
+    try { fs.unlinkSync(dest); } catch {}
+  }
+
+  try {
+    await execFileAsync('curl', ['-fL', '--show-error', '--connect-timeout', '20', '--retry', '2', url, '-o', dest], {
+      timeout: 180000,
+    });
+    return;
+  } catch (err) {
+    const detail = err && typeof err === 'object' && 'stderr' in err && err.stderr
+      ? String(err.stderr).trim()
+      : err instanceof Error ? err.message : String(err);
+    errors.push(`curl: ${detail}`);
+    try { fs.unlinkSync(dest); } catch {}
+  }
+
+  try {
+    await execFileAsync('wget', ['-q', '--timeout=20', '--tries=2', '-O', dest, url], {
+      timeout: 180000,
+    });
+    return;
+  } catch (err) {
+    const detail = err && typeof err === 'object' && 'stderr' in err && err.stderr
+      ? String(err.stderr).trim()
+      : err instanceof Error ? err.message : String(err);
+    errors.push(`wget: ${detail}`);
+    try { fs.unlinkSync(dest); } catch {}
+  }
+
+  throw new Error(
+    [
+      'Failed to download cloudflared.',
+      ...errors.map((e) => `  - ${e}`),
+      `You can also place the binary manually at ${path.join(BIN_DIR, 'cloudflared')} and chmod +x it, or run "start fik --no-tunnel".`,
+    ].join('\n')
+  );
+}
+
 async function resolveCloudflared() {
   try {
     await execFileAsync('cloudflared', ['--version'], { timeout: 4000 });
     return 'cloudflared';
   } catch {
-    // Check local ~/.fik/bin/cloudflared
+    // Check common user/local paths
   }
-  const localBin = path.join(BIN_DIR, 'cloudflared');
-  if (fs.existsSync(localBin)) return localBin;
+  const candidates = [
+    path.join(BIN_DIR, 'cloudflared'),
+    path.join(os.homedir(), '.local', 'bin', 'cloudflared'),
+    '/usr/local/bin/cloudflared',
+  ];
+  for (const bin of candidates) {
+    if (fs.existsSync(bin)) return bin;
+  }
 
   const platform = os.platform();
   const arch = os.arch();
@@ -684,15 +747,27 @@ async function resolveCloudflared() {
   }
 
   ensureDirs();
+  const localBin = path.join(BIN_DIR, 'cloudflared');
   const downloadUrl = `https://github.com/cloudflare/cloudflared/releases/latest/download/${asset}`;
-  console.log('[fik] cloudflared not found. Downloading binary to ~/.fik/bin/...');
+  console.log('[fik] cloudflared not found. Downloading binary (~40 MB) to ~/.fik/bin/...');
   if (asset.endsWith('.tgz')) {
-    const tgzPath = path.join(BIN_DIR, asset);
-    await execFileAsync('curl', ['-fsSL', downloadUrl, '-o', tgzPath], { timeout: 120000 });
-    await execFileAsync('tar', ['-xzf', tgzPath, '-C', BIN_DIR], { timeout: 30000 });
-    fs.unlinkSync(tgzPath);
+    const tgzPath = path.join(BIN_DIR, `${asset}.tmp`);
+    await downloadBinary(downloadUrl, tgzPath);
+    try {
+      await execFileAsync('tar', ['-xzf', tgzPath, '-C', BIN_DIR], { timeout: 30000 });
+    } finally {
+      try { fs.unlinkSync(tgzPath); } catch {}
+    }
   } else {
-    await execFileAsync('curl', ['-fsSL', downloadUrl, '-o', localBin], { timeout: 120000 });
+    const tmpBin = `${localBin}.tmp`;
+    await downloadBinary(downloadUrl, tmpBin);
+    const stat = fs.statSync(tmpBin);
+    if (stat.size < 1024 * 1024) {
+      try { fs.unlinkSync(tmpBin); } catch {}
+      throw new Error(`Downloaded cloudflared file is unexpectedly small (${stat.size} bytes). Check firewall or download manually to ${localBin}.`);
+    }
+    fs.chmodSync(tmpBin, 0o755);
+    fs.renameSync(tmpBin, localBin);
   }
   fs.chmodSync(localBin, 0o755);
   return localBin;
@@ -877,11 +952,16 @@ async function runStart(flags) {
   let tunnelUrl = `http://127.0.0.1:${serverInfo.port}`;
   let tunnelPid = null;
   if (!flags.noTunnel) {
-    const cloudflaredBin = await resolveCloudflared();
-    console.log('[fik] Opening temporary Cloudflare quick tunnel...');
-    const tunnel = await startTunnel(cloudflaredBin, serverInfo.port);
-    tunnelUrl = tunnel.tunnelUrl;
-    tunnelPid = tunnel.tunnelPid;
+    try {
+      const cloudflaredBin = await resolveCloudflared();
+      console.log('[fik] Opening temporary Cloudflare quick tunnel...');
+      const tunnel = await startTunnel(cloudflaredBin, serverInfo.port);
+      tunnelUrl = tunnel.tunnelUrl;
+      tunnelPid = tunnel.tunnelPid;
+    } catch (err) {
+      killPid(serverInfo.pid);
+      throw err;
+    }
   }
 
   const state = {
