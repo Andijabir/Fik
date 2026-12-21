@@ -11,7 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -198,12 +198,17 @@ func stopExistingSession() bool {
 	return had
 }
 
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
 func randomAPIKey() string {
-	buf := make([]byte, 24)
+	buf := make([]byte, 18)
 	if _, err := rand.Read(buf); err != nil {
 		panic(err)
 	}
-	return "fik_" + base64.RawURLEncoding.EncodeToString(buf)
+	return "fik_" + hex.EncodeToString(buf)
 }
 
 func verifyBearer(r *http.Request, expected string) bool {
@@ -1142,12 +1147,21 @@ type probeResult struct {
 	Err    string
 }
 
-func probeURLStatus(url string, timeoutSec int) probeResult {
+func probeURLStatus(url string, timeoutSec int, bearerToken string) probeResult {
 	lastErr := ""
 	if _, err := exec.LookPath("curl"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec+2)*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "4", "--max-time", strconv.Itoa(timeoutSec), url)
+		args := []string{"-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "4", "--max-time", strconv.Itoa(timeoutSec)}
+		if bearerToken != "" {
+			args = append(args, "-K", "-")
+		}
+		args = append(args, url)
+		cmd := exec.CommandContext(ctx, "curl", args...)
+		if bearerToken != "" {
+			safe := strings.NewReplacer("\r", "", "\n", "", "\"", "", "\\", "").Replace(bearerToken)
+			cmd.Stdin = strings.NewReader("header = \"Authorization: Bearer " + safe + "\"\n")
+		}
 		out, err := cmd.Output()
 		if code, convErr := strconv.Atoi(strings.TrimSpace(string(out))); convErr == nil && code > 0 {
 			return probeResult{OK: code == 200, Status: code}
@@ -1157,7 +1171,14 @@ func probeURLStatus(url string, timeoutSec int) probeResult {
 		}
 	}
 	client := &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return probeResult{OK: false, Status: 0, Err: err.Error()}
+	}
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if lastErr == "" {
 			lastErr = err.Error()
@@ -1171,12 +1192,26 @@ func probeURLStatus(url string, timeoutSec int) probeResult {
 func probePublicHealth(tunnelURL string) probeResult {
 	last := probeResult{OK: false, Err: "no attempt"}
 	for i := 0; i < 6; i++ {
-		last = probeURLStatus(tunnelURL+"/health", 5)
+		last = probeURLStatus(tunnelURL+"/health", 5, "")
 		if last.OK {
 			return last
 		}
 		if i < 5 {
 			time.Sleep(2 * time.Second)
+		}
+	}
+	return last
+}
+
+func probePublicAuth(tunnelURL, apiKey string) probeResult {
+	last := probeResult{OK: false, Err: "no attempt"}
+	for i := 0; i < 3; i++ {
+		last = probeURLStatus(tunnelURL+"/mcp", 5, apiKey)
+		if last.OK || last.Status == 401 {
+			return last
+		}
+		if i < 2 {
+			time.Sleep(1500 * time.Millisecond)
 		}
 	}
 	return last
@@ -1419,9 +1454,12 @@ func parseArgs(argv []string) (string, flags, error) {
 }
 
 func runServe(f flags) error {
-	apiKey := f.Key
+	apiKey := os.Getenv("FIK_API_KEY")
 	if apiKey == "" {
-		apiKey = randomAPIKey()
+		apiKey = f.Key
+	}
+	if apiKey == "" {
+		return errors.New("missing API key (expected FIK_API_KEY env or --key flag)")
 	}
 	cfg := config{APIKey: apiKey, ReadOnly: f.ReadOnly, NoShell: f.NoShell, Home: f.Home}
 	mux := http.NewServeMux()
@@ -1544,7 +1582,7 @@ func runServe(f flags) error {
 		return err
 	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
-	ready, _ := json.Marshal(map[string]any{"ready": true, "port": actualPort, "pid": os.Getpid()})
+	ready, _ := json.Marshal(map[string]any{"ready": true, "port": actualPort, "pid": os.Getpid(), "keyHash": sha256Hex(apiKey)})
 	fmt.Println(string(ready))
 	return http.Serve(ln, mux)
 }
@@ -1562,6 +1600,7 @@ func runStart(f flags) error {
 		fmt.Println("[fik] Stopped previous session.")
 	}
 	apiKey := randomAPIKey()
+	expectedKeyHash := sha256Hex(apiKey)
 	mode := "full"
 	if f.ReadOnly {
 		mode = "read-only"
@@ -1572,7 +1611,7 @@ func runStart(f flags) error {
 	if err != nil {
 		return err
 	}
-	args := []string{"serve", "--port", strconv.Itoa(f.Port), "--home", f.Home, "--key", apiKey}
+	args := []string{"serve", "--port", strconv.Itoa(f.Port), "--home", f.Home}
 	if f.ReadOnly {
 		args = append(args, "--read-only")
 	}
@@ -1591,6 +1630,7 @@ func runStart(f flags) error {
 	cmd := exec.Command(exe, args...)
 	cmd.Stdout = srvLogFile
 	cmd.Stderr = logFile
+	cmd.Env = append(os.Environ(), "FIK_API_KEY="+apiKey)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		_ = srvLogFile.Close()
@@ -1601,8 +1641,9 @@ func runStart(f flags) error {
 	_ = logFile.Close()
 
 	var info struct {
-		Port int `json:"port"`
-		PID  int `json:"pid"`
+		Port    int    `json:"port"`
+		PID     int    `json:"pid"`
+		KeyHash string `json:"keyHash"`
 	}
 	ready := false
 	deadline := time.Now().Add(10 * time.Second)
@@ -1627,6 +1668,15 @@ func runStart(f flags) error {
 		killPID(cmd.Process.Pid)
 		return errors.New("timed out starting local fik API/MCP server")
 	}
+	if info.KeyHash != expectedKeyHash {
+		killPID(info.PID)
+		return errors.New("local server key mismatch detected; aborting start")
+	}
+	localAuth := probeURLStatus(fmt.Sprintf("http://127.0.0.1:%d/mcp", info.Port), 4, apiKey)
+	if !localAuth.OK {
+		killPID(info.PID)
+		return fmt.Errorf("local /mcp auth self-check failed (HTTP %d: %s); aborting start", localAuth.Status, localAuth.Err)
+	}
 	fmt.Printf("[fik] Local API + MCP server running on http://127.0.0.1:%d\n", info.Port)
 
 	tunnelURL := fmt.Sprintf("http://127.0.0.1:%d", info.Port)
@@ -1648,6 +1698,16 @@ func runStart(f flags) error {
 		if check.OK {
 			publicHealth = "ok"
 			fmt.Printf("[fik] Public health check: OK (HTTP %d)\n", check.Status)
+			authCheck := probePublicAuth(tunnelURL, apiKey)
+			if authCheck.OK {
+				fmt.Printf("[fik] Public auth check: OK (HTTP %d)\n", authCheck.Status)
+			} else {
+				ad := authCheck.Err
+				if authCheck.Status > 0 {
+					ad = fmt.Sprintf("HTTP %d", authCheck.Status)
+				}
+				fmt.Printf("[fik] Warning: Public auth check failed for %s/mcp (%s). Run \"fik doctor\" to inspect.\n", tunnelURL, ad)
+			}
 		} else {
 			publicHealth = "unreachable"
 			detail := check.Err
@@ -1828,19 +1888,39 @@ func runDoctor() {
 		fmt.Printf("[INFO] Background mode: %s%s\n", st.BackgroundMode, sess)
 	}
 	if srvLive {
-		lc := probeURLStatus(fmt.Sprintf("http://127.0.0.1:%d/health", st.Port), 4)
+		lc := probeURLStatus(fmt.Sprintf("http://127.0.0.1:%d/health", st.Port), 4, "")
 		if lc.OK {
 			fmt.Println("[OK] Local /health: HTTP 200")
 		} else {
 			fmt.Printf("[FAIL] Local /health: %s (HTTP %d)\n", lc.Err, lc.Status)
 		}
+		if st.APIKey != "" {
+			la := probeURLStatus(fmt.Sprintf("http://127.0.0.1:%d/mcp", st.Port), 4, st.APIKey)
+			if la.OK {
+				fmt.Println("[OK] Local /mcp auth: HTTP 200")
+			} else if la.Status == 401 {
+				fmt.Println("[FAIL] Local /mcp auth: HTTP 401 (key mismatch — run \"start fik\")")
+			} else {
+				fmt.Printf("[FAIL] Local /mcp auth: %s (HTTP %d)\n", la.Err, la.Status)
+			}
+		}
 	}
 	if strings.HasPrefix(st.TunnelURL, "https://") {
-		pc := probeURLStatus(st.TunnelURL+"/health", 6)
+		pc := probeURLStatus(st.TunnelURL+"/health", 6, "")
 		if pc.OK {
 			fmt.Println("[OK] Public /health: HTTP 200")
 		} else {
 			fmt.Printf("[FAIL] Public /health: %s (HTTP %d)\n", pc.Err, pc.Status)
+		}
+		if pc.OK && st.APIKey != "" {
+			pa := probeURLStatus(st.TunnelURL+"/mcp", 6, st.APIKey)
+			if pa.OK {
+				fmt.Println("[OK] Public /mcp auth: HTTP 200")
+			} else if pa.Status == 401 {
+				fmt.Println("[FAIL] Public /mcp auth: HTTP 401 (proxy/tunnel rejected Authorization header)")
+			} else {
+				fmt.Printf("[FAIL] Public /mcp auth: %s (HTTP %d)\n", pa.Err, pa.Status)
+			}
 		}
 	}
 }

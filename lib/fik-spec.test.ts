@@ -150,7 +150,7 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
     ['fik.rb', rbCli],
     ['cmd/fik/main.go', goCli],
   ] as const) {
-    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background']) {
+    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background', 'FIK_API_KEY', 'keyHash', 'Local /mcp auth', 'Public /mcp auth']) {
       assert.ok(src.includes(token), `${label} missing ${token}`);
     }
   }

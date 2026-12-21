@@ -141,6 +141,14 @@ def sha256(value: str) -> bytes:
     return hashlib.sha256(value.encode("utf-8")).digest()
 
 
+def sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def generate_api_key() -> str:
+    return f"fik_{secrets.token_hex(18)}"
+
+
 def verify_bearer(headers: Any, expected_key: str) -> bool:
     auth = headers.get("Authorization") or ""
     alt = headers.get("X-Api-Key") or ""
@@ -1005,12 +1013,20 @@ def start_tunnel(cloudflared_bin: str, local_port: int) -> tuple[str, int]:
     )
 
 
-def probe_url_status(url: str, timeout_sec: int = 6) -> dict[str, Any]:
+def probe_url_status(url: str, timeout_sec: int = 6, bearer_token: str = "") -> dict[str, Any]:
     last_err = ""
     if shutil.which("curl"):
         try:
+            args = ["curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "4", "--max-time", str(timeout_sec)]
+            stdin_data = None
+            if bearer_token:
+                args.extend(["-K", "-"])
+                safe = bearer_token.replace("\r", "").replace("\n", "").replace('"', "").replace("\\", "")
+                stdin_data = f'header = "Authorization: Bearer {safe}"\n'
+            args.append(url)
             proc = subprocess.run(
-                ["curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "4", "--max-time", str(timeout_sec), url],
+                args,
+                input=stdin_data,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec + 2,
@@ -1024,7 +1040,10 @@ def probe_url_status(url: str, timeout_sec: int = 6) -> dict[str, Any]:
         except Exception as exc:
             last_err = str(exc)
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": f"fik/{VERSION}"})
+        headers = {"User-Agent": f"fik/{VERSION}"}
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             return {"ok": resp.status == 200, "status": resp.status, "via": "urllib"}
     except urllib.error.HTTPError as exc:
@@ -1042,6 +1061,17 @@ def probe_public_health(tunnel_url: str) -> dict[str, Any]:
             return last
         if attempt < 5:
             time.sleep(2)
+    return last
+
+
+def probe_public_auth(tunnel_url: str, api_key: str) -> dict[str, Any]:
+    last: dict[str, Any] = {"ok": False, "status": 0, "error": "no attempt"}
+    for attempt in range(3):
+        last = probe_url_status(f"{tunnel_url}/mcp", 5, api_key)
+        if last.get("ok") or last.get("status") == 401:
+            return last
+        if attempt < 2:
+            time.sleep(1.5)
     return last
 
 
@@ -1227,7 +1257,9 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
 
 
 def run_serve(flags: dict[str, Any]) -> None:
-    api_key = flags["key"] or f"fik_{secrets.token_urlsafe(24)}"
+    api_key = os.environ.get("FIK_API_KEY") or flags["key"] or ""
+    if not api_key:
+        raise ValueError("Missing API key (expected FIK_API_KEY env or --key flag).")
     config = {
         "apiKey": api_key,
         "readOnly": flags["readOnly"],
@@ -1236,7 +1268,7 @@ def run_serve(flags: dict[str, Any]) -> None:
     }
     server = ThreadedHTTPServer(("127.0.0.1", flags["port"]), make_handler(config))
     actual_port = server.server_address[1]
-    sys.stdout.write(json.dumps({"ready": True, "port": actual_port, "pid": os.getpid()}) + "\n")
+    sys.stdout.write(json.dumps({"ready": True, "port": actual_port, "pid": os.getpid(), "keyHash": sha256_hex(api_key)}) + "\n")
     sys.stdout.flush()
     server.serve_forever()
 
@@ -1252,15 +1284,18 @@ def run_start(flags: dict[str, Any]) -> None:
     elif stop_existing_session():
         print("[fik] Stopped previous session.")
 
-    api_key = f"fik_{secrets.token_urlsafe(24)}"
+    api_key = generate_api_key()
+    expected_key_hash = sha256_hex(api_key)
     mode = "read-only" if flags["readOnly"] else "no-shell" if flags["noShell"] else "full"
     script_path = os.path.abspath(__file__)
-    child_args = [sys.executable, script_path, "serve", "--port", str(flags["port"]), "--home", flags["home"], "--key", api_key]
+    child_args = [sys.executable, script_path, "serve", "--port", str(flags["port"]), "--home", flags["home"]]
     if flags["readOnly"]:
         child_args.append("--read-only")
     if flags["noShell"]:
         child_args.append("--no-shell")
 
+    child_env = os.environ.copy()
+    child_env["FIK_API_KEY"] = api_key
     with open(SERVER_LOG_FILE, "w", encoding="utf-8") as srv_log, open(LOG_FILE, "a", encoding="utf-8") as err_log:
         os.chmod(SERVER_LOG_FILE, 0o600)
         server_proc = subprocess.Popen(
@@ -1269,6 +1304,7 @@ def run_start(flags: dict[str, Any]) -> None:
             stdout=srv_log,
             stderr=err_log,
             start_new_session=True,
+            env=child_env,
         )
 
     info: dict[str, Any] | None = None
@@ -1289,6 +1325,14 @@ def run_start(flags: dict[str, Any]) -> None:
     if info is None:
         kill_pid(server_proc.pid)
         raise RuntimeError("Timed out starting local fik API/MCP server.")
+    if info.get("keyHash") != expected_key_hash:
+        kill_pid(info["pid"])
+        raise RuntimeError("Local server key mismatch detected. Aborting start.")
+    local_auth = probe_url_status(f"http://127.0.0.1:{info['port']}/mcp", 4, api_key)
+    if not local_auth.get("ok"):
+        kill_pid(info["pid"])
+        detail = f"HTTP {local_auth['status']}" if local_auth.get("status") else str(local_auth.get("error") or "unreachable")
+        raise RuntimeError(f"Local /mcp auth self-check failed ({detail}). Aborting start.")
     print(f"[fik] Local API + MCP server running on http://127.0.0.1:{info['port']}")
 
     tunnel_url = f"http://127.0.0.1:{info['port']}"
@@ -1303,6 +1347,12 @@ def run_start(flags: dict[str, Any]) -> None:
             if check.get("ok"):
                 public_health = "ok"
                 print(f"[fik] Public health check: OK (HTTP {check.get('status')})")
+                auth_check = probe_public_auth(tunnel_url, api_key)
+                if auth_check.get("ok"):
+                    print(f"[fik] Public auth check: OK (HTTP {auth_check.get('status')})")
+                else:
+                    ad = f"HTTP {auth_check['status']}" if auth_check.get("status") else str(auth_check.get("error") or "unreachable")
+                    print(f'[fik] Warning: Public auth check failed for {tunnel_url}/mcp ({ad}). Run "fik doctor" to inspect.')
             else:
                 public_health = "unreachable"
                 detail = f"HTTP {check['status']}" if check.get("status") else str(check.get("error") or "unreachable")
@@ -1423,10 +1473,18 @@ def run_doctor() -> None:
     if srv_live:
         lc = probe_url_status(f"http://127.0.0.1:{state['port']}/health", 4)
         print(f"[{'OK' if lc.get('ok') else 'FAIL'}] Local /health: {'HTTP 200' if lc.get('ok') else lc.get('error') or 'HTTP ' + str(lc.get('status'))}")
+        if state.get("apiKey"):
+            la = probe_url_status(f"http://127.0.0.1:{state['port']}/mcp", 4, str(state["apiKey"]))
+            la_msg = "HTTP 200" if la.get("ok") else ('HTTP 401 (key mismatch — run "start fik")' if la.get("status") == 401 else la.get("error") or "HTTP " + str(la.get("status")))
+            print(f"[{'OK' if la.get('ok') else 'FAIL'}] Local /mcp auth: {la_msg}")
     t_url = str(state.get("tunnelUrl") or "")
     if t_url.startswith("https://"):
         pc = probe_url_status(f"{t_url}/health", 6)
         print(f"[{'OK' if pc.get('ok') else 'FAIL'}] Public /health: {'HTTP 200' if pc.get('ok') else pc.get('error') or 'HTTP ' + str(pc.get('status'))}")
+        if pc.get("ok") and state.get("apiKey"):
+            pa = probe_url_status(f"{t_url}/mcp", 6, str(state["apiKey"]))
+            pa_msg = "HTTP 200" if pa.get("ok") else ("HTTP 401 (proxy/tunnel rejected Authorization header)" if pa.get("status") == 401 else pa.get("error") or "HTTP " + str(pa.get("status")))
+            print(f"[{'OK' if pa.get('ok') else 'FAIL'}] Public /mcp auth: {pa_msg}")
 
 
 def remove_if_matches(file_path: Path, marker: str | None) -> bool:

@@ -107,6 +107,14 @@ def sha256_bin(value)
   Digest::SHA256.digest(value.to_s)
 end
 
+def sha256_hex(value)
+  Digest::SHA256.hexdigest(value.to_s)
+end
+
+def generate_api_key
+  "fik_#{SecureRandom.hex(18)}"
+end
+
 def verify_bearer(req, expected_key)
   auth = req['Authorization'].to_s
   alt = req['X-Api-Key'].to_s
@@ -648,10 +656,18 @@ def start_tunnel(cf_bin, local_port)
   raise "Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log#{tail.empty? ? '' : "\n#{tail}"}"
 end
 
-def probe_url_status(url, timeout_sec = 6)
+def probe_url_status(url, timeout_sec = 6, bearer_token = '')
   last_err = ''
   if which('curl')
-    stdout, stderr, = Open3.capture3('curl', '-4', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '4', '--max-time', timeout_sec.to_s, url)
+    args = ['curl', '-4', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '4', '--max-time', timeout_sec.to_s]
+    opts = {}
+    unless bearer_token.to_s.empty?
+      args << '-K' << '-'
+      safe = bearer_token.to_s.gsub(/[\r\n"\\]/, '')
+      opts[:stdin_data] = "header = \"Authorization: Bearer #{safe}\"\n"
+    end
+    args << url
+    stdout, stderr, = Open3.capture3(*args, **opts)
     code_str = stdout.to_s.strip
     return { ok: code_str == '200', status: code_str.to_i, via: 'curl -4' } if code_str.match?(/\A\d+\z/) && code_str.to_i.positive?
 
@@ -662,7 +678,9 @@ def probe_url_status(url, timeout_sec = 6)
   http.use_ssl = uri.scheme == 'https'
   http.open_timeout = 4
   http.read_timeout = timeout_sec
-  resp = http.get(uri.request_uri)
+  req = Net::HTTP::Get.new(uri.request_uri)
+  req['Authorization'] = "Bearer #{bearer_token}" unless bearer_token.to_s.empty?
+  resp = http.request(req)
   code = resp.code.to_i
   { ok: code == 200, status: code, via: 'net/http' }
 rescue StandardError => e
@@ -676,6 +694,17 @@ def probe_public_health(tunnel_url)
     return last if last[:ok]
 
     sleep 2 if i < 5
+  end
+  last
+end
+
+def probe_public_auth(tunnel_url, api_key)
+  last = { ok: false, status: 0, error: 'no attempt' }
+  3.times do |i|
+    last = probe_url_status("#{tunnel_url}/mcp", 5, api_key)
+    return last if last[:ok] || last[:status] == 401
+
+    sleep 1.5 if i < 2
   end
   last
 end
@@ -833,7 +862,9 @@ def parse_args(argv)
 end
 
 def run_serve(flags)
-  api_key = flags[:key].empty? ? "fik_#{SecureRandom.urlsafe_base64(24)}" : flags[:key]
+  api_key = ENV['FIK_API_KEY'].to_s.empty? ? flags[:key].to_s : ENV['FIK_API_KEY'].to_s
+  raise 'Missing API key (expected FIK_API_KEY env or --key flag).' if api_key.empty?
+
   config = { api_key: api_key, read_only: flags[:read_only], no_shell: flags[:no_shell], home: flags[:home] }
   server = WEBrick::HTTPServer.new(
     BindAddress: '127.0.0.1',
@@ -894,7 +925,7 @@ def run_serve(flags)
     end
   end
   actual_port = server.config[:Port]
-  $stdout.puts JSON.generate(ready: true, port: actual_port, pid: Process.pid)
+  $stdout.puts JSON.generate(ready: true, port: actual_port, pid: Process.pid, keyHash: sha256_hex(api_key))
   $stdout.flush
   trap('HUP', 'IGNORE')
   trap('TERM') { server.shutdown }
@@ -912,14 +943,15 @@ def run_start(flags)
     puts '[fik] Stopped previous session.'
   end
 
-  api_key = "fik_#{SecureRandom.urlsafe_base64(24)}"
+  api_key = generate_api_key
+  expected_key_hash = sha256_hex(api_key)
   mode = flags[:read_only] ? 'read-only' : (flags[:no_shell] ? 'no-shell' : 'full')
-  args = [RbConfig.ruby, File.expand_path(__FILE__), 'serve', '--port', flags[:port].to_s, '--home', flags[:home], '--key', api_key]
+  args = [RbConfig.ruby, File.expand_path(__FILE__), 'serve', '--port', flags[:port].to_s, '--home', flags[:home]]
   args << '--read-only' if flags[:read_only]
   args << '--no-shell' if flags[:no_shell]
 
   File.open(SERVER_LOG_FILE, 'w') { |f| f.chmod(0o600) }
-  server_pid = spawn(*args, in: '/dev/null', out: [SERVER_LOG_FILE, 'w'], err: [LOG_FILE, 'a'], pgroup: true)
+  server_pid = spawn({ 'FIK_API_KEY' => api_key }, *args, in: '/dev/null', out: [SERVER_LOG_FILE, 'w'], err: [LOG_FILE, 'a'], pgroup: true)
   Process.detach(server_pid)
 
   info = nil
@@ -940,6 +972,16 @@ def run_start(flags)
     kill_pid(server_pid)
     raise 'Timed out starting local fik API/MCP server.'
   end
+  if info['keyHash'] != expected_key_hash
+    kill_pid(info['pid'])
+    raise 'Local server key mismatch detected. Aborting start.'
+  end
+  local_auth = probe_url_status("http://127.0.0.1:#{info['port']}/mcp", 4, api_key)
+  unless local_auth[:ok]
+    kill_pid(info['pid'])
+    detail = local_auth[:status].to_i.positive? ? "HTTP #{local_auth[:status]}" : (local_auth[:error] || 'unreachable')
+    raise "Local /mcp auth self-check failed (#{detail}). Aborting start."
+  end
   puts "[fik] Local API + MCP server running on http://127.0.0.1:#{info['port']}"
 
   tunnel_url = "http://127.0.0.1:#{info['port']}"
@@ -954,6 +996,13 @@ def run_start(flags)
       if check[:ok]
         public_health = 'ok'
         puts "[fik] Public health check: OK (HTTP #{check[:status]})"
+        auth_check = probe_public_auth(tunnel_url, api_key)
+        if auth_check[:ok]
+          puts "[fik] Public auth check: OK (HTTP #{auth_check[:status]})"
+        else
+          ad = auth_check[:status].to_i.positive? ? "HTTP #{auth_check[:status]}" : (auth_check[:error] || 'unreachable')
+          puts "[fik] Warning: Public auth check failed for #{tunnel_url}/mcp (#{ad}). Run \"fik doctor\" to inspect."
+        end
       else
         public_health = 'unreachable'
         detail = check[:status].to_i.positive? ? "HTTP #{check[:status]}" : (check[:error] || 'unreachable')
@@ -1074,11 +1123,21 @@ def run_doctor
   if srv_live
     lc = probe_url_status("http://127.0.0.1:#{state['port']}/health", 4)
     puts "[#{lc[:ok] ? 'OK' : 'FAIL'}] Local /health: #{lc[:ok] ? 'HTTP 200' : (lc[:error] || "HTTP #{lc[:status]}")}"
+    if state['apiKey']
+      la = probe_url_status("http://127.0.0.1:#{state['port']}/mcp", 4, state['apiKey'])
+      la_msg = la[:ok] ? 'HTTP 200' : (la[:status] == 401 ? 'HTTP 401 (key mismatch — run "start fik")' : (la[:error] || "HTTP #{la[:status]}"))
+      puts "[#{la[:ok] ? 'OK' : 'FAIL'}] Local /mcp auth: #{la_msg}"
+    end
   end
   return unless state['tunnelUrl'].to_s.start_with?('https://')
 
   pc = probe_url_status("#{state['tunnelUrl']}/health", 6)
   puts "[#{pc[:ok] ? 'OK' : 'FAIL'}] Public /health: #{pc[:ok] ? 'HTTP 200' : (pc[:error] || "HTTP #{pc[:status]}")}"
+  return unless pc[:ok] && state['apiKey']
+
+  pa = probe_url_status("#{state['tunnelUrl']}/mcp", 6, state['apiKey'])
+  pa_msg = pa[:ok] ? 'HTTP 200' : (pa[:status] == 401 ? 'HTTP 401 (proxy/tunnel rejected Authorization header)' : (pa[:error] || "HTTP #{pa[:status]}"))
+  puts "[#{pa[:ok] ? 'OK' : 'FAIL'}] Public /mcp auth: #{pa_msg}"
 end
 
 def remove_if_matches(path, marker)

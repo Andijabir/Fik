@@ -183,6 +183,14 @@ function sha256(str) {
   return crypto.createHash('sha256').update(String(str), 'utf8').digest();
 }
 
+function sha256Hex(str) {
+  return crypto.createHash('sha256').update(String(str), 'utf8').digest('hex');
+}
+
+function generateApiKey() {
+  return `fik_${crypto.randomBytes(18).toString('hex')}`;
+}
+
 function verifyBearer(req, expectedKey) {
   const auth = req.headers['authorization'] || '';
   const altKey = req.headers['x-api-key'] || '';
@@ -1218,23 +1226,34 @@ async function detectBackgroundMethod() {
   return 'nohup';
 }
 
-async function probeUrlStatus(url, timeoutSec = 6) {
+async function probeUrlStatus(url, timeoutSec = 6, bearerToken = '') {
   let lastErr = '';
   try {
-    const { stdout } = await execFileAsync(
-      'curl',
-      ['-4', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '4', '--max-time', String(timeoutSec), url],
-      { timeout: (timeoutSec + 2) * 1000 }
-    );
-    const code = Number(stdout.trim());
+    const args = ['-4', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout', '4', '--max-time', String(timeoutSec)];
+    if (bearerToken) args.push('-K', '-');
+    args.push(url);
+    const stdout = await new Promise((resolve, reject) => {
+      const child = execFile('curl', args, { timeout: (timeoutSec + 2) * 1000 }, (err, out, errOut) => {
+        if (err) {
+          const detail = errOut ? String(errOut).trim() : err.message;
+          reject(new Error(detail));
+        } else {
+          resolve(out);
+        }
+      });
+      if (bearerToken && child.stdin) {
+        const safe = String(bearerToken).replace(/[\r\n"\\]/g, '');
+        child.stdin.end(`header = "Authorization: Bearer ${safe}"\n`);
+      }
+    });
+    const code = Number(String(stdout).trim());
     if (code > 0) return { ok: code === 200, status: code, via: 'curl -4' };
   } catch (err) {
-    lastErr = err && typeof err === 'object' && 'stderr' in err && err.stderr
-      ? String(err.stderr).trim()
-      : err instanceof Error ? err.message : String(err);
+    lastErr = err instanceof Error ? err.message : String(err);
   }
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutSec * 1000) });
+    const headers = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : undefined;
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutSec * 1000) });
     return { ok: res.status === 200, status: res.status, via: 'fetch' };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1249,6 +1268,17 @@ async function probePublicHealth(tunnelUrl) {
     last = await probeUrlStatus(healthUrl, 5);
     if (last.ok) return last;
     if (attempt < 5) await sleepMs(2000);
+  }
+  return last;
+}
+
+async function probePublicAuth(tunnelUrl, apiKey) {
+  const mcpUrl = `${tunnelUrl}/mcp`;
+  let last = { ok: false, status: 0, error: 'no attempt' };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    last = await probeUrlStatus(mcpUrl, 5, apiKey);
+    if (last.ok || last.status === 401) return last;
+    if (attempt < 2) await sleepMs(1500);
   }
   return last;
 }
@@ -1380,7 +1410,10 @@ function printBanner(state) {
 }
 
 async function runServeDaemon(flags) {
-  const apiKey = flags.key || `fik_${crypto.randomBytes(24).toString('base64url')}`;
+  const apiKey = process.env.FIK_API_KEY || flags.key || '';
+  if (!apiKey) {
+    throw new Error('Missing API key (expected FIK_API_KEY env or --key flag).');
+  }
   const config = {
     apiKey,
     readOnly: flags.readOnly,
@@ -1394,7 +1427,7 @@ async function runServeDaemon(flags) {
   });
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : flags.port;
-  process.stdout.write(JSON.stringify({ ready: true, port: actualPort, pid: process.pid }) + '\n');
+  process.stdout.write(JSON.stringify({ ready: true, port: actualPort, pid: process.pid, keyHash: sha256Hex(apiKey) }) + '\n');
 }
 
 async function runStart(flags) {
@@ -1413,10 +1446,11 @@ async function runStart(flags) {
     }
   }
 
-  const apiKey = `fik_${crypto.randomBytes(24).toString('base64url')}`;
+  const apiKey = generateApiKey();
+  const expectedKeyHash = sha256Hex(apiKey);
   const mode = flags.readOnly ? 'read-only' : flags.noShell ? 'no-shell' : 'full';
   const scriptPath = fileURLToPath(import.meta.url);
-  const childArgs = [scriptPath, 'serve', '--port', String(flags.port), '--home', flags.home, '--key', apiKey];
+  const childArgs = [scriptPath, 'serve', '--port', String(flags.port), '--home', flags.home];
   if (flags.readOnly) childArgs.push('--read-only');
   if (flags.noShell) childArgs.push('--no-shell');
 
@@ -1425,6 +1459,7 @@ async function runStart(flags) {
   const serverChild = spawn(process.execPath, childArgs, {
     detached: true,
     stdio: ['ignore', serverLogFd, errLogFd],
+    env: { ...process.env, FIK_API_KEY: apiKey },
   });
   try {
     fs.closeSync(serverLogFd);
@@ -1458,6 +1493,15 @@ async function runStart(flags) {
     killPid(serverChild.pid);
     throw new Error('Timed out starting local fik API/MCP server.');
   }
+  if (!serverInfo.keyHash || serverInfo.keyHash !== expectedKeyHash) {
+    killPid(serverInfo.pid);
+    throw new Error('Local server key mismatch detected. Aborting start.');
+  }
+  const localAuth = await probeUrlStatus(`http://127.0.0.1:${serverInfo.port}/mcp`, 4, apiKey);
+  if (!localAuth.ok) {
+    killPid(serverInfo.pid);
+    throw new Error(`Local /mcp auth self-check failed (${localAuth.status ? 'HTTP ' + localAuth.status : localAuth.error}). Aborting start.`);
+  }
 
   console.log(`[fik] Local API + MCP server running on http://127.0.0.1:${serverInfo.port}`);
 
@@ -1475,6 +1519,12 @@ async function runStart(flags) {
       if (check.ok) {
         publicHealth = 'ok';
         console.log(`[fik] Public health check: OK (HTTP ${check.status})`);
+        const authCheck = await probePublicAuth(tunnelUrl, apiKey);
+        if (authCheck.ok) {
+          console.log(`[fik] Public auth check: OK (HTTP ${authCheck.status})`);
+        } else {
+          console.log(`[fik] Warning: Public auth check failed for ${tunnelUrl}/mcp (${authCheck.status ? 'HTTP ' + authCheck.status : authCheck.error}). Run "fik doctor" to inspect.`);
+        }
       } else {
         publicHealth = 'unreachable';
         console.log(`[fik] Warning: Public health check failed for ${tunnelUrl}/health (${check.status ? 'HTTP ' + check.status : check.error}). Tunnel may still be propagating or outbound HTTPS may be blocked. Run "fik doctor" to inspect.`);
@@ -1605,10 +1655,18 @@ async function runDoctor() {
   if (srvLive) {
     const localCheck = await probeUrlStatus(`http://127.0.0.1:${state.port}/health`, 4);
     console.log(`[${localCheck.ok ? 'OK' : 'FAIL'}] Local /health: ${localCheck.ok ? 'HTTP 200' : localCheck.error || 'HTTP ' + localCheck.status}`);
+    if (state.apiKey) {
+      const localAuth = await probeUrlStatus(`http://127.0.0.1:${state.port}/mcp`, 4, state.apiKey);
+      console.log(`[${localAuth.ok ? 'OK' : 'FAIL'}] Local /mcp auth: ${localAuth.ok ? 'HTTP 200' : localAuth.status === 401 ? 'HTTP 401 (key mismatch — run "start fik")' : localAuth.error || 'HTTP ' + localAuth.status}`);
+    }
   }
   if (state.tunnelUrl && state.tunnelUrl.startsWith('https://')) {
     const pubCheck = await probeUrlStatus(`${state.tunnelUrl}/health`, 6);
     console.log(`[${pubCheck.ok ? 'OK' : 'FAIL'}] Public /health: ${pubCheck.ok ? 'HTTP 200' : pubCheck.error || 'HTTP ' + pubCheck.status}`);
+    if (pubCheck.ok && state.apiKey) {
+      const pubAuth = await probeUrlStatus(`${state.tunnelUrl}/mcp`, 6, state.apiKey);
+      console.log(`[${pubAuth.ok ? 'OK' : 'FAIL'}] Public /mcp auth: ${pubAuth.ok ? 'HTTP 200' : pubAuth.status === 401 ? 'HTTP 401 (proxy/tunnel rejected Authorization header)' : pubAuth.error || 'HTTP ' + pubAuth.status}`);
+    }
   }
 }
 
