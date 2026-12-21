@@ -76,13 +76,13 @@ If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the 
 
 | Flag | Description |
 | --- | --- |
-| `--read-only` | Only allow read-only host and file tools (`host_info`, `log_tail`, `proc_list`, `cron_list`, `fs_list`, `fs_search`, `fs_read`) |
-| `--no-shell` | Allow file, host, and `cpanel_uapi` tools, disable `shell_exec` |
-| `--port <number>` | Bind the local server to a specific port on `127.0.0.1` |
+| `--background`, `--bg` | Recommended when away from screen. Detaches via `tmux`, `screen`, or `nohup` so `fik` keeps running even if your terminal closes or times out (logs in `~/.fik/bg.log`; mutually exclusive with `--keepalive`) |
+| `--keepalive` | Keeps your current terminal open with a silent no-log ping every 60s to prevent idle logout (`Ctrl+C` returns to shell while `fik` stays running; mutually exclusive with `--background`) |
+| `--no-shell` | Allows file edits, search, logs, and `cpanel_uapi`, while blocking arbitrary shell commands (`shell_exec`) |
+| `--read-only` | Inspect-only mode (`host_info`, `log_tail`, `proc_list`, `cron_list`, `fs_list`, `fs_search`, `fs_read`). Blocks edits, deletes, cPanel changes, and shell commands |
+| `--port <number>` | Bind the local server to a fixed port on `127.0.0.1` (defaults to an auto-assigned free port) |
 | `--home <dir>` | Confine file tools to `<dir>` (defaults to `$HOME`) |
-| `--no-tunnel` | Run locally on `127.0.0.1` without opening a Cloudflare Tunnel |
-| `--keepalive` | Stay attached silently sending a no-log ping every 60s to keep the terminal active (`Ctrl+C` leaves `fik` running) |
-| `--background`, `--bg` | Run detached via `tmux`, `screen`, or `nohup` so the tunnel survives terminal disconnects (logs in `~/.fik/bg.log`; mutually exclusive with `--keepalive`) |
+| `--no-tunnel` | Run locally on `127.0.0.1` without opening a public Cloudflare Tunnel |
 
 ## Uninstall
 

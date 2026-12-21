@@ -231,35 +231,28 @@ export function QuickstartSection({
                 <span className="text-xs font-semibold text-slate-800">Optional flags</span>
                 <span className="text-xs text-slate-500">Updates command and preview</span>
               </div>
-              <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="flex items-start gap-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={flags.readOnly}
+                    checked={Boolean(flags.background)}
                     onChange={(e) =>
                       onFlagsChange({
                         ...flags,
-                        readOnly: e.target.checked,
-                        noShell: e.target.checked ? true : flags.noShell,
+                        background: e.target.checked,
+                        keepalive: e.target.checked ? false : flags.keepalive,
                       })
                     }
-                    className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900"
                   />
-                  <span className="font-mono">--read-only</span>
+                  <span className="space-y-0.5">
+                    <span className="block font-mono font-medium text-slate-900">--background</span>
+                    <span className="block text-[11px] leading-snug text-slate-500">
+                      Runs detached (tmux/screen/nohup) so fik stays live if your terminal closes or times out.
+                    </span>
+                  </span>
                 </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={flags.noShell || flags.readOnly}
-                    disabled={flags.readOnly}
-                    onChange={(e) =>
-                      onFlagsChange({ ...flags, noShell: e.target.checked })
-                    }
-                    className="h-4 w-4 rounded border-slate-300 accent-slate-900 disabled:opacity-50"
-                  />
-                  <span className="font-mono">--no-shell</span>
-                </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <label className={`flex items-start gap-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer${flags.background ? ' opacity-60' : ''}`}>
                   <input
                     type="checkbox"
                     checked={Boolean(flags.keepalive) && !flags.background}
@@ -271,24 +264,51 @@ export function QuickstartSection({
                         background: e.target.checked ? false : flags.background,
                       })
                     }
-                    className="h-4 w-4 rounded border-slate-300 accent-slate-900 disabled:opacity-50"
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900 disabled:opacity-50"
                   />
-                  <span className="font-mono">--keepalive</span>
+                  <span className="space-y-0.5">
+                    <span className="block font-mono font-medium text-slate-900">--keepalive</span>
+                    <span className="block text-[11px] leading-snug text-slate-500">
+                      Keeps this terminal open with a silent ping every 60s (Ctrl+C leaves fik running).
+                    </span>
+                  </span>
                 </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <label className={`flex items-start gap-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer${flags.readOnly ? ' opacity-60' : ''}`}>
                   <input
                     type="checkbox"
-                    checked={Boolean(flags.background)}
+                    checked={flags.noShell || flags.readOnly}
+                    disabled={flags.readOnly}
+                    onChange={(e) =>
+                      onFlagsChange({ ...flags, noShell: e.target.checked })
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900 disabled:opacity-50"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-mono font-medium text-slate-900">--no-shell</span>
+                    <span className="block text-[11px] leading-snug text-slate-500">
+                      Allows file edits and cPanel UAPI, but blocks shell commands (shell_exec).
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={flags.readOnly}
                     onChange={(e) =>
                       onFlagsChange({
                         ...flags,
-                        background: e.target.checked,
-                        keepalive: e.target.checked ? false : flags.keepalive,
+                        readOnly: e.target.checked,
+                        noShell: e.target.checked ? true : flags.noShell,
                       })
                     }
-                    className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900"
                   />
-                  <span className="font-mono">--background</span>
+                  <span className="space-y-0.5">
+                    <span className="block font-mono font-medium text-slate-900">--read-only</span>
+                    <span className="block text-[11px] leading-snug text-slate-500">
+                      Inspect only. Blocks edits, deletes, cPanel changes, and shell commands.
+                    </span>
+                  </span>
                 </label>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

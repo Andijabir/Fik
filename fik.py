@@ -1188,13 +1188,15 @@ def print_banner(state: dict[str, Any]) -> None:
     print(f"Mode:     {state['mode']}  |  Root: {state['home']}")
     if state.get("backgroundMode"):
         sess = f": {state['sessionName']}" if state.get("sessionName") else ""
-        print(f"Session:  background ({state['backgroundMode']}{sess})")
+        print(f"Session:  background ({state['backgroundMode']}{sess}) — safe to close terminal")
+    else:
+        print("Session:  detached — keeps running on exit (or --background)")
     print("")
     print("Agent Config (JSON):")
     print(json.dumps(cfg, indent=2))
     print(border)
     print("Link expired? Just run `start fik` again for a new key & tunnel.")
-    print("Stop: fik stop   |   Status: fik status   |   Check: fik doctor")
+    print("Stop: fik stop   |   Status: fik status   |   Help: fik help   |   Check: fik doctor")
     print("")
 
 
@@ -1257,6 +1259,8 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
 
 
 def run_serve(flags: dict[str, Any]) -> None:
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     api_key = os.environ.get("FIK_API_KEY") or flags["key"] or ""
     if not api_key:
         raise ValueError("Missing API key (expected FIK_API_KEY env or --key flag).")
@@ -1389,6 +1393,8 @@ def run_start(flags: dict[str, Any]) -> None:
     print_banner(state)
     sys.stdout.flush()
     if flags["keepalive"]:
+        print("[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.")
+        sys.stdout.flush()
         run_keepalive_loop(info["port"], silent=False)
 
 
@@ -1399,6 +1405,8 @@ def run_keepalive_loop(port: int, silent: bool = False) -> None:
         nonlocal stopped
         stopped = True
 
+    if silent and hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
     while not stopped:
@@ -1523,21 +1531,35 @@ Usage:
   start fik [options]     Start (or restart with new key & tunnel)
   fik start [options]     Same as "start fik"
   fik restart [options]   Rotate API key and open a fresh tunnel
-  fik stop                Stop running server and tunnel
-  fik status [--show-key] Check active tunnel status
-  fik doctor              Diagnose host connectivity, cloudflared, and session health
+  fik stop                Stop running server, tunnel, and background session
+  fik status [--show-key] Check active server, tunnel, and background status
+  fik doctor              Diagnose PATH, curl -4, cloudflared, and auth health
   uninstall fik           Stop fik and remove CLI files and state
   fik uninstall           Same as "uninstall fik"
   fik version             Print version
 
 Options:
-  --read-only             Only allow read-only host and file tools
-  --no-shell              Allow files & cPanel UAPI, disable shell_exec
-  --port <number>         Bind local server to a specific port on 127.0.0.1
-  --home <dir>            Confine file operations to <dir> (default: $HOME)
-  --no-tunnel             Run local API + MCP server without Cloudflare Tunnel
-  --keepalive             Silent no-log ping every 60s to keep terminal alive
-  --background, --bg      Detach session using tmux, screen, or nohup""")
+  --background, --bg      Recommended when away from screen. Detaches via tmux,
+                          screen, or nohup so fik keeps running even if your
+                          terminal closes or times out. (Logs: ~/.fik/bg.log)
+  --keepalive             Keeps your current terminal open with a silent ping
+                          every 60s to prevent idle logout. Ctrl+C returns to
+                          the shell while fik stays running. (Mutually exclusive
+                          with --background.)
+  --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
+                          blocks arbitrary shell commands (shell_exec).
+  --read-only             Inspect-only mode. Allows host info, logs, processes,
+                          cron list, and file list/search/read. Blocks edits,
+                          deletes, cPanel changes, and shell commands.
+  --port <number>         Bind local server to a fixed port on 127.0.0.1
+                          (defaults to an auto-assigned free port).
+  --home <dir>            Confine file tools to <dir> (default: $HOME).
+  --no-tunnel             Run locally on 127.0.0.1 without opening a public
+                          Cloudflare Tunnel (useful for local testing).
+
+Tip: Closing your terminal without stopping fik?
+  Use "start fik --background" so it survives terminal disconnects.
+  Check status anytime with "fik status" and stop it with "fik stop".""")
 
 
 def main() -> None:

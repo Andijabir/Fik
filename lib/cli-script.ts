@@ -1401,18 +1401,21 @@ function printBanner(state) {
   console.log(\`Header:   Authorization: Bearer \${state.apiKey}\`);
   console.log(\`Mode:     \${state.mode}  |  Root: \${state.home}\`);
   if (state.backgroundMode) {
-    console.log(\`Session:  background (\${state.backgroundMode}\${state.sessionName ? ': ' + state.sessionName : ''})\`);
+    console.log(\`Session:  background (\${state.backgroundMode}\${state.sessionName ? ': ' + state.sessionName : ''}) — safe to close terminal\`);
+  } else {
+    console.log('Session:  detached — keeps running on exit (or --background)');
   }
   console.log('');
   console.log('Agent Config (JSON):');
   console.log(JSON.stringify(mcpConfig, null, 2));
   console.log(border);
   console.log('Link expired? Just run \`start fik\` again for a new key & tunnel.');
-  console.log('Stop: fik stop   |   Status: fik status   |   Check: fik doctor');
+  console.log('Stop: fik stop   |   Status: fik status   |   Help: fik help   |   Check: fik doctor');
   console.log('');
 }
 
 async function runServeDaemon(flags) {
+  process.on('SIGHUP', () => {});
   const apiKey = process.env.FIK_API_KEY || flags.key || '';
   if (!apiKey) {
     throw new Error('Missing API key (expected FIK_API_KEY env or --key flag).');
@@ -1564,6 +1567,7 @@ async function runStart(flags) {
   }
   printBanner(state);
   if (flags.keepalive) {
+    console.log('[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.');
     await runKeepaliveLoop(serverInfo.port, false);
   }
 }
@@ -1577,6 +1581,9 @@ async function runKeepaliveLoop(port, silent = false) {
     if (timer) clearTimeout(timer);
     if (wake) wake();
   };
+  if (silent) {
+    process.on('SIGHUP', () => {});
+  }
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   while (!stopped) {
@@ -1681,21 +1688,35 @@ Usage:
   start fik [options]     Start (or restart with new key & tunnel)
   fik start [options]     Same as "start fik"
   fik restart [options]   Rotate API key and open a fresh tunnel
-  fik stop                Stop running server and tunnel
-  fik status [--show-key] Check active tunnel status
-  fik doctor              Diagnose host connectivity, cloudflared, and session health
+  fik stop                Stop running server, tunnel, and background session
+  fik status [--show-key] Check active server, tunnel, and background status
+  fik doctor              Diagnose PATH, curl -4, cloudflared, and auth health
   uninstall fik           Stop fik and remove CLI files and state
   fik uninstall           Same as "uninstall fik"
   fik version             Print version
 
 Options:
-  --read-only             Only allow read-only host and file tools
-  --no-shell              Allow files & cPanel UAPI, disable shell_exec
-  --port <number>         Bind local server to a specific port on 127.0.0.1
-  --home <dir>            Confine file operations to <dir> (default: $HOME)
-  --no-tunnel             Run local API + MCP server without Cloudflare Tunnel
-  --keepalive             Silent no-log ping every 60s to keep terminal alive
-  --background, --bg      Detach session using tmux, screen, or nohup
+  --background, --bg      Recommended when away from screen. Detaches via tmux,
+                          screen, or nohup so fik keeps running even if your
+                          terminal closes or times out. (Logs: ~/.fik/bg.log)
+  --keepalive             Keeps your current terminal open with a silent ping
+                          every 60s to prevent idle logout. Ctrl+C returns to
+                          the shell while fik stays running. (Mutually exclusive
+                          with --background.)
+  --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
+                          blocks arbitrary shell commands (shell_exec).
+  --read-only             Inspect-only mode. Allows host info, logs, processes,
+                          cron list, and file list/search/read. Blocks edits,
+                          deletes, cPanel changes, and shell commands.
+  --port <number>         Bind local server to a fixed port on 127.0.0.1
+                          (defaults to an auto-assigned free port).
+  --home <dir>            Confine file tools to <dir> (default: $HOME).
+  --no-tunnel             Run locally on 127.0.0.1 without opening a public
+                          Cloudflare Tunnel (useful for local testing).
+
+Tip: Closing your terminal without stopping fik?
+  Use "start fik --background" so it survives terminal disconnects.
+  Check status anytime with "fik status" and stop it with "fik stop".
 \`);
 }
 
@@ -2088,9 +2109,11 @@ echo ""
 echo "Installed fik (\${SELECTED_RUNTIME}) to \${BIN_DIR}/fik"
 echo "Repo: ${FIK_REPO_URL}"
 echo ""
-echo "Start (or renew tunnel):  start fik"
-echo "Stop active session:      fik stop"
-echo "Uninstall anytime:        uninstall fik"
+echo "Start (detached):              start fik"
+echo "Start (survives disconnect):   start fik --background"
+echo "See all flags & descriptions:  fik help"
+echo "Stop active session:           fik stop"
+echo "Uninstall anytime:             uninstall fik"
 `;
 }
 

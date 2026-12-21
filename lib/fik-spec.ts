@@ -392,8 +392,11 @@ export function formatTerminalOutput(bundle: AgentConfigBundle, preset: AgentPre
   if (bundle.flags.background) {
     extraLines.push('[fik] Background mode: detached via tmux (session: fik-session)');
   } else if (bundle.flags.keepalive) {
-    extraLines.push('[fik] Keepalive enabled: silent 60s ping (Ctrl+C exits foreground wait)');
+    extraLines.push('[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.');
   }
+  const sessionLine = bundle.flags.background
+    ? 'Session:  background (tmux: fik-session) — safe to close terminal'
+    : 'Session:  detached — keeps running on exit (or --background)';
 
   return [
     `$ ${bundle.command}`,
@@ -402,6 +405,7 @@ export function formatTerminalOutput(bundle: AgentConfigBundle, preset: AgentPre
     `[fik] Mode: ${modeLabel}  |  Root: ${homeDir}`,
     '[fik] Opening temporary Cloudflare quick tunnel...',
     '[fik] Public health check: OK (HTTP 200)',
+    '[fik] Public auth check: OK (HTTP 200)',
     ...extraLines,
     '',
     border,
@@ -411,12 +415,14 @@ export function formatTerminalOutput(bundle: AgentConfigBundle, preset: AgentPre
     `API URL:  ${bundle.apiUrl}`,
     `API Key:  ${bundle.apiKey}`,
     `Header:   Authorization: Bearer ${bundle.apiKey}`,
+    `Mode:     ${modeLabel}  |  Root: ${homeDir}`,
+    sessionLine,
     '',
     'Agent Config (JSON):',
     JSON.stringify(buildMcpJson(bundle, preset), null, 2),
     border,
     'Link expired? Just run `start fik` again for a new key & tunnel.',
-    'Stop: fik stop   |   Status: fik status   |   Check: fik doctor',
+    'Stop: fik stop   |   Status: fik status   |   Help: fik help   |   Check: fik doctor',
   ].join('\n');
 }
 

@@ -1384,14 +1384,16 @@ func printBanner(st stateFile) {
 		if st.SessionName != "" {
 			sess = ": " + st.SessionName
 		}
-		fmt.Printf("Session:  background (%s%s)\n", st.BackgroundMode, sess)
+		fmt.Printf("Session:  background (%s%s) — safe to close terminal\n", st.BackgroundMode, sess)
+	} else {
+		fmt.Println("Session:  detached — keeps running on exit (or --background)")
 	}
 	fmt.Println()
 	fmt.Println("Agent Config (JSON):")
 	fmt.Println(string(cfgJSON))
 	fmt.Println(border)
 	fmt.Println("Link expired? Just run `start fik` again for a new key & tunnel.")
-	fmt.Println("Stop: fik stop   |   Status: fik status   |   Check: fik doctor")
+	fmt.Println("Stop: fik stop   |   Status: fik status   |   Help: fik help   |   Check: fik doctor")
 	fmt.Println()
 }
 
@@ -1454,6 +1456,7 @@ func parseArgs(argv []string) (string, flags, error) {
 }
 
 func runServe(f flags) error {
+	signal.Ignore(syscall.SIGHUP)
 	apiKey := os.Getenv("FIK_API_KEY")
 	if apiKey == "" {
 		apiKey = f.Key
@@ -1760,12 +1763,16 @@ func runStart(f flags) error {
 	}
 	printBanner(st)
 	if f.Keepalive {
+		fmt.Println("[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.")
 		runKeepaliveLoop(info.Port, false)
 	}
 	return nil
 }
 
 func runKeepaliveLoop(port int, silent bool) {
+	if silent {
+		signal.Ignore(syscall.SIGHUP)
+	}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
@@ -1969,7 +1976,43 @@ func main() {
 	case "version":
 		fmt.Printf("fik v%s (go)\n", version)
 	case "help":
-		fmt.Printf("fik v%s (go) - Instant MCP + REST API bridge for your web host\nRepo: %s\n\nUsage:\n  start fik [options]\n  fik stop | status [--show-key] | restart | doctor | uninstall | version\n\nOptions:\n  --read-only | --no-shell | --port <N> | --home <DIR> | --no-tunnel | --keepalive | --background\n", version, repoURL)
+		fmt.Printf(`fik v%s (go) - Instant MCP + REST API bridge for your web host
+Repo: %s
+
+Usage:
+  start fik [options]     Start (or restart with new key & tunnel)
+  fik start [options]     Same as "start fik"
+  fik restart [options]   Rotate API key and open a fresh tunnel
+  fik stop                Stop running server, tunnel, and background session
+  fik status [--show-key] Check active server, tunnel, and background status
+  fik doctor              Diagnose PATH, curl -4, cloudflared, and auth health
+  uninstall fik           Stop fik and remove CLI files and state
+  fik uninstall           Same as "uninstall fik"
+  fik version             Print version
+
+Options:
+  --background, --bg      Recommended when away from screen. Detaches via tmux,
+                          screen, or nohup so fik keeps running even if your
+                          terminal closes or times out. (Logs: ~/.fik/bg.log)
+  --keepalive             Keeps your current terminal open with a silent ping
+                          every 60s to prevent idle logout. Ctrl+C returns to
+                          the shell while fik stays running. (Mutually exclusive
+                          with --background.)
+  --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
+                          blocks arbitrary shell commands (shell_exec).
+  --read-only             Inspect-only mode. Allows host info, logs, processes,
+                          cron list, and file list/search/read. Blocks edits,
+                          deletes, cPanel changes, and shell commands.
+  --port <number>         Bind local server to a fixed port on 127.0.0.1
+                          (defaults to an auto-assigned free port).
+  --home <dir>            Confine file tools to <dir> (default: $HOME).
+  --no-tunnel             Run locally on 127.0.0.1 without opening a public
+                          Cloudflare Tunnel (useful for local testing).
+
+Tip: Closing your terminal without stopping fik?
+  Use "start fik --background" so it survives terminal disconnects.
+  Check status anytime with "fik status" and stop it with "fik stop".
+`, version, repoURL)
 	case "serve":
 		err = runServe(f)
 	case "stop":
