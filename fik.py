@@ -37,6 +37,7 @@ LOG_FILE = FIK_DIR / "fik.log"
 SERVER_LOG_FILE = FIK_DIR / "server.log"
 TUNNEL_LOG_FILE = FIK_DIR / "tunnel.log"
 BG_LOG_FILE = FIK_DIR / "bg.log"
+AUDIT_LOG_FILE = FIK_DIR / "audit.log"
 BG_STATUS_FILE = FIK_DIR / "bg-status.json"
 BG_SESSION_NAME = "fik-session"
 MAX_BODY_BYTES = 1024 * 1024
@@ -754,6 +755,7 @@ def make_handler(config: dict[str, Any]):
             pass
 
         def send_json(self, status: int, data: Any) -> None:
+            self._audit_status = status
             body = json.dumps(data, indent=2).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -776,19 +778,22 @@ def make_handler(config: dict[str, Any]):
             return data
 
         def handle_request(self, method: str) -> None:
+            started = time.monotonic()
+            self._audit_status = 0
+            detail = "-"
             parsed = urllib.parse.urlparse(self.path)
             pathname = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
-            if pathname == "/health" and method == "GET":
-                self.send_json(200, {"ok": True, "service": "fik"})
-                return
-
-            if not verify_bearer(self.headers, config["apiKey"]):
-                self.send_json(401, {"error": "Unauthorized. Provide Authorization: Bearer <api_key>."})
-                return
-
             try:
+                if pathname == "/health" and method == "GET":
+                    self.send_json(200, {"ok": True, "service": "fik"})
+                    return
+
+                if not verify_bearer(self.headers, config["apiKey"]):
+                    self.send_json(401, {"error": "Unauthorized. Provide Authorization: Bearer <api_key>."})
+                    return
+
                 if pathname == "/mcp":
                     if method == "GET":
                         self.send_json(200, {
@@ -799,8 +804,17 @@ def make_handler(config: dict[str, Any]):
                         })
                         return
                     if method == "POST":
-                        reply = handle_mcp_rpc(config, self.read_json())
+                        body = self.read_json()
+                        rpc_method = body.get("method")
+                        if isinstance(rpc_method, str):
+                            params = body.get("params")
+                            if rpc_method == "tools/call" and isinstance(params, dict) and isinstance(params.get("name"), str):
+                                detail = f"tools/call:{params['name']}"
+                            else:
+                                detail = rpc_method
+                        reply = handle_mcp_rpc(config, body)
                         if reply is None:
+                            self._audit_status = 204
                             self.send_response(204)
                             self.end_headers()
                             return
@@ -844,6 +858,13 @@ def make_handler(config: dict[str, Any]):
                     self.send_json(404, {"error": "Not found."})
             except Exception as exc:
                 self.send_json(400, {"error": str(exc)})
+            finally:
+                if not (pathname == "/health" and method == "GET"):
+                    elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+                    cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+                    xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                    remote = self.client_address[0] if self.client_address else ""
+                    append_audit_log(self._audit_status, elapsed_ms, method, pathname, detail, cf_ip or xff or remote)
 
         def do_GET(self) -> None:
             self.handle_request("GET")
@@ -1214,12 +1235,16 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
         "port": 0,
         "home": str(Path.home()),
         "key": "",
+        "logTarget": "audit",
+        "logLines": 50,
     }
     i = 0
     while i < len(args):
         tok = args[i]
-        if tok in ("start", "stop", "status", "restart", "doctor", "uninstall", "help", "serve", "version"):
+        if tok in ("start", "stop", "status", "restart", "doctor", "logs", "update", "uninstall", "help", "serve", "version"):
             command = tok
+        elif command == "logs" and tok in ("audit", "server", "tunnel", "bg", "fik"):
+            flags["logTarget"] = tok
         elif tok == "fik":
             pass
         elif tok == "--read-only":
@@ -1236,6 +1261,12 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
             flags["bgChild"] = True
         elif tok == "--show-key":
             flags["showKey"] = True
+        elif tok in ("-n", "--lines") and i + 1 < len(args):
+            i += 1
+            n = int(args[i])
+            if n < 1 or n > 500:
+                raise ValueError("Invalid --lines value. Use 1-500.")
+            flags["logLines"] = n
         elif tok == "--port" and i + 1 < len(args):
             i += 1
             p = int(args[i])
@@ -1523,6 +1554,74 @@ def run_uninstall() -> None:
     print("[fik] Uninstalled cleanly.")
 
 
+def sanitize_log_token(val: Any, max_len: int = 80) -> str:
+    cleaned = re.sub(r"[^\x21-\x7e]", "", str(val or ""))[:max_len]
+    return cleaned or "-"
+
+
+def append_audit_log(status: int, duration_ms: int, method: str, pathname: str, detail: str, ip: str) -> None:
+    try:
+        ensure_dirs()
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        line = f"{ts} {status} {duration_ms}ms {sanitize_log_token(method, 12)} {sanitize_log_token(pathname, 120)} {sanitize_log_token(detail, 80)} {sanitize_log_token(ip, 64)}\n"
+        fd = os.open(str(AUDIT_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def run_logs(flags: dict[str, Any]) -> None:
+    targets = {
+        "audit": AUDIT_LOG_FILE,
+        "server": SERVER_LOG_FILE,
+        "tunnel": TUNNEL_LOG_FILE,
+        "bg": BG_LOG_FILE,
+        "fik": LOG_FILE,
+    }
+    key = flags.get("logTarget") or "audit"
+    file_path = targets.get(key)
+    if file_path is None:
+        raise ValueError(f"Unknown log target: {key}. Use audit, server, tunnel, bg, or fik.")
+    if not file_path.exists():
+        print(f"[fik] No {key} log entries yet ({file_path}).")
+        return
+    content = read_log_tail(file_path, int(flags.get("logLines") or 50))
+    if not content:
+        print(f"[fik] {key} log is empty ({file_path}).")
+        return
+    print(content)
+
+
+def run_update() -> None:
+    runtime = os.environ.get("FIK_RUNTIME") or "python"
+    install_url = "https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh"
+    print(f"[fik] Updating fik (runtime: {runtime})...")
+    script = "\n".join([
+        "tmp=$(mktemp) || exit 1",
+        "trap 'rm -f \"$tmp\"' EXIT",
+        "if command -v curl >/dev/null 2>&1; then",
+        '  curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"',
+        "elif command -v wget >/dev/null 2>&1; then",
+        '  wget -qO "$tmp" "$1"',
+        "else",
+        '  echo "[fik] Error: curl or wget is required to update." >&2',
+        "  exit 1",
+        "fi",
+        'if command -v bash >/dev/null 2>&1; then bash "$tmp"; else sh "$tmp"; fi',
+    ])
+    env = os.environ.copy()
+    env["FIK_RUNTIME"] = runtime
+    proc = subprocess.run(["sh", "-c", script, "_", install_url], env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Update failed (exit code {proc.returncode}).")
+    state = read_state()
+    if state and is_process_alive(state.get("serverPid")):
+        print('[fik] Active session is still running the previous version. Run "start fik" to restart with the updated CLI.')
+
+
 def print_help() -> None:
     print(f"""fik v{VERSION} (python) - Instant MCP + REST API bridge for your web host
 Repo: {REPO_URL}
@@ -1533,7 +1632,9 @@ Usage:
   fik restart [options]   Rotate API key and open a fresh tunnel
   fik stop                Stop running server, tunnel, and background session
   fik status [--show-key] Check active server, tunnel, and background status
+  fik logs [target] [-n N] Tail audit (default), server, tunnel, bg, or fik log
   fik doctor              Diagnose PATH, curl -4, cloudflared, and auth health
+  fik update              Download and install the latest fik release
   uninstall fik           Stop fik and remove CLI files and state
   fik uninstall           Same as "uninstall fik"
   fik version             Print version
@@ -1576,6 +1677,10 @@ def main() -> None:
         run_uninstall()
     elif cmd == "doctor":
         run_doctor()
+    elif cmd == "logs":
+        run_logs(flags)
+    elif cmd == "update":
+        run_update()
     elif cmd == "status":
         state = read_state()
         if not state or not is_process_alive(state.get("serverPid")):

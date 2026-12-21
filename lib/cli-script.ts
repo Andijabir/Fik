@@ -26,6 +26,7 @@ const LOG_FILE = path.join(FIK_DIR, 'fik.log');
 const SERVER_LOG_FILE = path.join(FIK_DIR, 'server.log');
 const TUNNEL_LOG_FILE = path.join(FIK_DIR, 'tunnel.log');
 const BG_LOG_FILE = path.join(FIK_DIR, 'bg.log');
+const AUDIT_LOG_FILE = path.join(FIK_DIR, 'audit.log');
 const BG_STATUS_FILE = path.join(FIK_DIR, 'bg-status.json');
 const BG_SESSION_NAME = 'fik-session';
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -140,12 +141,18 @@ function parseArgs(argv) {
     home: os.homedir(),
     daemon: false,
     key: '',
+    logTarget: 'audit',
+    logLines: 50,
   };
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
-    if (token === 'start' || token === 'stop' || token === 'status' || token === 'restart' || token === 'doctor' || token === 'uninstall' || token === 'help' || token === 'serve' || token === 'version') {
+    if (token === 'start' || token === 'stop' || token === 'status' || token === 'restart' || token === 'doctor' || token === 'logs' || token === 'update' || token === 'uninstall' || token === 'help' || token === 'serve' || token === 'version') {
       command = token;
+      continue;
+    }
+    if (command === 'logs' && (token === 'audit' || token === 'server' || token === 'tunnel' || token === 'bg' || token === 'fik')) {
+      flags.logTarget = token;
       continue;
     }
     if (token === 'fik') {
@@ -160,7 +167,13 @@ function parseArgs(argv) {
     else if (token === '--bg-child') flags.bgChild = true;
     else if (token === '--show-key') flags.showKey = true;
     else if (token === '--daemon') flags.daemon = true;
-    else if (token === '--port' && args[i + 1]) {
+    else if ((token === '-n' || token === '--lines') && args[i + 1]) {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 1 || n > 500) {
+        throw new Error('Invalid --lines value. Use 1-500.');
+      }
+      flags.logLines = n;
+    } else if (token === '--port' && args[i + 1]) {
       const p = Number(args[++i]);
       if (!Number.isInteger(p) || p < 0 || p > 65535) {
         throw new Error('Invalid --port value. Use 0-65535.');
@@ -924,10 +937,47 @@ async function handleMcpRpc(config, payload) {
   }
 }
 
+function sanitizeLogToken(val, maxLen = 80) {
+  const cleaned = String(val || '').replace(/[^\\x21-\\x7E]/g, '').slice(0, maxLen);
+  return cleaned || '-';
+}
+
+function getClientIp(req) {
+  const cf = req.headers['cf-connecting-ip'];
+  if (typeof cf === 'string' && cf.trim()) return sanitizeLogToken(cf.trim(), 64);
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return sanitizeLogToken(xff.split(',')[0].trim(), 64);
+  return sanitizeLogToken(req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '', 64);
+}
+
+function appendAuditLog(entry) {
+  try {
+    ensureDirs();
+    const line = \`\${new Date().toISOString()} \${entry.status} \${entry.durationMs}ms \${sanitizeLogToken(entry.method, 12)} \${sanitizeLogToken(entry.pathname, 120)} \${sanitizeLogToken(entry.detail, 80)} \${sanitizeLogToken(entry.ip, 64)}\\n\`;
+    fs.appendFileSync(AUDIT_LOG_FILE, line, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Audit logging must never crash request handling
+  }
+}
+
 function createServer(config) {
   return http.createServer(async (req, res) => {
+    const startedAt = Date.now();
     const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = parsedUrl.pathname;
+    let detail = '-';
+
+    res.once('finish', () => {
+      if (pathname === '/health' && req.method === 'GET') return;
+      appendAuditLog({
+        status: res.statusCode,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        method: req.method || 'GET',
+        pathname,
+        detail,
+        ip: getClientIp(req),
+      });
+    });
 
     if (pathname === '/health' && req.method === 'GET') {
       return sendJson(res, 200, { ok: true, service: 'fik' });
@@ -949,6 +999,13 @@ function createServer(config) {
         }
         if (req.method === 'POST') {
           const body = await readJsonBody(req);
+          if (body && typeof body.method === 'string') {
+            if (body.method === 'tools/call' && body.params && typeof body.params.name === 'string') {
+              detail = \`tools/call:\${body.params.name}\`;
+            } else {
+              detail = body.method;
+            }
+          }
           const reply = await handleMcpRpc(config, body);
           if (reply === null) {
             res.writeHead(204);
@@ -1680,6 +1737,65 @@ async function runDoctor() {
   }
 }
 
+function runLogs(flags) {
+  const targets = {
+    audit: AUDIT_LOG_FILE,
+    server: SERVER_LOG_FILE,
+    tunnel: TUNNEL_LOG_FILE,
+    bg: BG_LOG_FILE,
+    fik: LOG_FILE,
+  };
+  const key = flags.logTarget || 'audit';
+  const filePath = targets[key];
+  if (!filePath) {
+    throw new Error(\`Unknown log target: \${key}. Use audit, server, tunnel, bg, or fik.\`);
+  }
+  if (!fs.existsSync(filePath)) {
+    console.log(\`[fik] No \${key} log entries yet (\${filePath}).\`);
+    return;
+  }
+  const content = readLogTail(filePath, flags.logLines || 50);
+  if (!content) {
+    console.log(\`[fik] \${key} log is empty (\${filePath}).\`);
+    return;
+  }
+  console.log(content);
+}
+
+async function runUpdate() {
+  const runtime = process.env.FIK_RUNTIME || 'node';
+  const installUrl = '${FIK_RAW_BASE}/install.sh';
+  console.log(\`[fik] Updating fik (runtime: \${runtime})...\`);
+  const script = [
+    'tmp=$(mktemp) || exit 1',
+    'trap \\\'rm -f "$tmp"\\\' EXIT',
+    'if command -v curl >/dev/null 2>&1; then',
+    '  curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"',
+    'elif command -v wget >/dev/null 2>&1; then',
+    '  wget -qO "$tmp" "$1"',
+    'else',
+    '  echo "[fik] Error: curl or wget is required to update." >&2',
+    '  exit 1',
+    'fi',
+    'if command -v bash >/dev/null 2>&1; then bash "$tmp"; else sh "$tmp"; fi',
+  ].join('\\n');
+  await new Promise((resolve, reject) => {
+    const child = spawn('sh', ['-c', script, '_', installUrl], {
+      stdio: 'inherit',
+      env: { ...process.env, FIK_RUNTIME: runtime },
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(\`Update failed (exit code \${code}).\`));
+    });
+  });
+  const state = readState();
+  if (state && isProcessAlive(state.serverPid)) {
+    console.log('[fik] Active session is still running the previous version. Run "start fik" to restart with the updated CLI.');
+  }
+}
+
 function printHelp() {
   console.log(\`fik v\${VERSION} - Instant MCP + REST API bridge for your web host
 Repo: ${FIK_REPO_URL}
@@ -1690,7 +1806,9 @@ Usage:
   fik restart [options]   Rotate API key and open a fresh tunnel
   fik stop                Stop running server, tunnel, and background session
   fik status [--show-key] Check active server, tunnel, and background status
+  fik logs [target] [-n N] Tail audit (default), server, tunnel, bg, or fik log
   fik doctor              Diagnose PATH, curl -4, cloudflared, and auth health
+  fik update              Download and install the latest fik release
   uninstall fik           Stop fik and remove CLI files and state
   fik uninstall           Same as "uninstall fik"
   fik version             Print version
@@ -1784,6 +1902,14 @@ async function main() {
   }
   if (command === 'doctor') {
     await runDoctor();
+    return;
+  }
+  if (command === 'logs') {
+    runLogs(flags);
+    return;
+  }
+  if (command === 'update') {
+    await runUpdate();
     return;
   }
   if (command === 'status') {

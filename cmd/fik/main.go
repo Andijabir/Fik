@@ -54,6 +54,7 @@ var (
 	serverLogFilePath string
 	tunnelLogFilePath string
 	bgLogFilePath     string
+	auditLogFilePath  string
 	bgStatusFilePath  string
 )
 
@@ -75,6 +76,8 @@ type flags struct {
 	Port       int
 	Home       string
 	Key        string
+	LogTarget  string
+	LogLines   int
 }
 
 type stateFile struct {
@@ -105,6 +108,7 @@ func initPaths() {
 	serverLogFilePath = filepath.Join(fikDirPath, "server.log")
 	tunnelLogFilePath = filepath.Join(fikDirPath, "tunnel.log")
 	bgLogFilePath = filepath.Join(fikDirPath, "bg.log")
+	auditLogFilePath = filepath.Join(fikDirPath, "audit.log")
 	bgStatusFilePath = filepath.Join(fikDirPath, "bg-status.json")
 }
 
@@ -1397,16 +1401,82 @@ func printBanner(st stateFile) {
 	fmt.Println()
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func sanitizeLogToken(val string, maxLen int) string {
+	var b strings.Builder
+	for i := 0; i < len(val) && b.Len() < maxLen; i++ {
+		c := val[i]
+		if c >= 0x21 && c <= 0x7e {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "-"
+	}
+	return b.String()
+}
+
+func clientIP(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		return sanitizeLogToken(cf, 64)
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0])
+		if first != "" {
+			return sanitizeLogToken(first, 64)
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return sanitizeLogToken(host, 64)
+	}
+	return sanitizeLogToken(r.RemoteAddr, 64)
+}
+
+func appendAuditLog(status int, durationMs int64, method, pathname, detail, ip string) {
+	_ = ensureDirs()
+	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	line := fmt.Sprintf("%s %d %dms %s %s %s %s\n",
+		ts,
+		status,
+		durationMs,
+		sanitizeLogToken(method, 12),
+		sanitizeLogToken(pathname, 120),
+		sanitizeLogToken(detail, 80),
+		sanitizeLogToken(ip, 64),
+	)
+	fh, err := os.OpenFile(auditLogFilePath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer fh.Close()
+	_, _ = fh.WriteString(line)
+}
+
 func parseArgs(argv []string) (string, flags, error) {
 	home, _ := os.UserHomeDir()
 	cmd := "start"
-	f := flags{Home: home}
+	f := flags{Home: home, LogTarget: "audit", LogLines: 50}
 	for i := 1; i < len(argv); i++ {
 		tok := argv[i]
 		switch tok {
-		case "start", "stop", "status", "restart", "doctor", "uninstall", "help", "serve", "version":
+		case "start", "stop", "status", "restart", "doctor", "logs", "update", "uninstall", "help", "serve", "version":
 			cmd = tok
-		case "fik":
+		case "audit", "server", "tunnel", "bg", "fik":
+			if cmd == "logs" {
+				f.LogTarget = tok
+			} else if tok != "fik" {
+				return "", f, fmt.Errorf("unknown argument: %s", tok)
+			}
 		case "--read-only":
 			f.ReadOnly = true
 		case "--no-shell":
@@ -1421,6 +1491,16 @@ func parseArgs(argv []string) (string, flags, error) {
 			f.BgChild = true
 		case "--show-key":
 			f.ShowKey = true
+		case "-n", "--lines":
+			if i+1 >= len(argv) {
+				return "", f, errors.New("missing value for --lines")
+			}
+			i++
+			n, err := strconv.Atoi(argv[i])
+			if err != nil || n < 1 || n > 500 {
+				return "", f, errors.New("invalid --lines value (use 1-500)")
+			}
+			f.LogLines = n
 		case "--port":
 			if i+1 >= len(argv) {
 				return "", f, errors.New("missing value for --port")
@@ -1466,7 +1546,16 @@ func runServe(f flags) error {
 	}
 	cfg := config{APIKey: apiKey, ReadOnly: f.ReadOnly, NoShell: f.NoShell, Home: f.Home}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		detail := "-"
+		w := &statusRecorder{ResponseWriter: rw, status: 200}
+		defer func() {
+			if r.URL.Path == "/health" && r.Method == http.MethodGet {
+				return
+			}
+			appendAuditLog(w.status, time.Since(started).Milliseconds(), r.Method, r.URL.Path, detail, clientIP(r))
+		}()
 		if r.URL.Path == "/health" && r.Method == http.MethodGet {
 			sendJSON(w, 200, map[string]any{"ok": true, "service": "fik"})
 			return
@@ -1492,6 +1581,21 @@ func runServe(f flags) error {
 			if bErr != nil {
 				sendJSON(w, 400, map[string]any{"error": bErr.Error()})
 				return
+			}
+			if m, ok := body["method"].(string); ok {
+				if m == "tools/call" {
+					if params, ok := body["params"].(map[string]any); ok {
+						if name, ok := params["name"].(string); ok && name != "" {
+							detail = "tools/call:" + name
+						} else {
+							detail = m
+						}
+					} else {
+						detail = m
+					}
+				} else {
+					detail = m
+				}
 			}
 			reply := handleMcpRPC(cfg, body)
 			if reply == nil {
@@ -1965,6 +2069,73 @@ func runUninstall() {
 	fmt.Println("[fik] Uninstalled cleanly.")
 }
 
+func runLogs(f flags) error {
+	targets := map[string]string{
+		"audit":  auditLogFilePath,
+		"server": serverLogFilePath,
+		"tunnel": tunnelLogFilePath,
+		"bg":     bgLogFilePath,
+		"fik":    logFilePath,
+	}
+	key := f.LogTarget
+	if key == "" {
+		key = "audit"
+	}
+	filePath, ok := targets[key]
+	if !ok {
+		return fmt.Errorf("unknown log target: %s (use audit, server, tunnel, bg, or fik)", key)
+	}
+	if _, err := os.Stat(filePath); err != nil {
+		fmt.Printf("[fik] No %s log entries yet (%s).\n", key, filePath)
+		return nil
+	}
+	lines := f.LogLines
+	if lines <= 0 {
+		lines = 50
+	}
+	content := readLogTail(filePath, lines)
+	if content == "" {
+		fmt.Printf("[fik] %s log is empty (%s).\n", key, filePath)
+		return nil
+	}
+	fmt.Println(content)
+	return nil
+}
+
+func runUpdate() error {
+	rt := os.Getenv("FIK_RUNTIME")
+	if rt == "" {
+		rt = "go"
+	}
+	installURL := "https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh"
+	fmt.Printf("[fik] Updating fik (runtime: %s)...\n", rt)
+	script := strings.Join([]string{
+		"tmp=$(mktemp) || exit 1",
+		`trap 'rm -f "$tmp"' EXIT`,
+		"if command -v curl >/dev/null 2>&1; then",
+		`  curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"`,
+		"elif command -v wget >/dev/null 2>&1; then",
+		`  wget -qO "$tmp" "$1"`,
+		"else",
+		`  echo "[fik] Error: curl or wget is required to update." >&2`,
+		"  exit 1",
+		"fi",
+		`if command -v bash >/dev/null 2>&1; then bash "$tmp"; else sh "$tmp"; fi`,
+	}, "\n")
+	cmd := exec.Command("sh", "-c", script, "_", installURL)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Stdin = os.Stdin
+	cmd.Env = append(os.Environ(), "FIK_RUNTIME="+rt)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("update failed: %w", err)
+	}
+	if st := readState(); st != nil && processAlive(st.ServerPID) {
+		fmt.Println(`[fik] Active session is still running the previous version. Run "start fik" to restart with the updated CLI.`)
+	}
+	return nil
+}
+
 func main() {
 	initPaths()
 	cmd, f, err := parseArgs(os.Args)
@@ -1985,7 +2156,9 @@ Usage:
   fik restart [options]   Rotate API key and open a fresh tunnel
   fik stop                Stop running server, tunnel, and background session
   fik status [--show-key] Check active server, tunnel, and background status
+  fik logs [target] [-n N] Tail audit (default), server, tunnel, bg, or fik log
   fik doctor              Diagnose PATH, curl -4, cloudflared, and auth health
+  fik update              Download and install the latest fik release
   uninstall fik           Stop fik and remove CLI files and state
   fik uninstall           Same as "uninstall fik"
   fik version             Print version
@@ -2025,6 +2198,10 @@ Tip: Closing your terminal without stopping fik?
 		runUninstall()
 	case "doctor":
 		runDoctor()
+	case "logs":
+		err = runLogs(f)
+	case "update":
+		err = runUpdate()
 	case "status":
 		st := readState()
 		if st == nil || !processAlive(st.ServerPID) {

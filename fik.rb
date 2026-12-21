@@ -26,6 +26,7 @@ LOG_FILE = File.join(FIK_DIR, 'fik.log')
 SERVER_LOG_FILE = File.join(FIK_DIR, 'server.log')
 TUNNEL_LOG_FILE = File.join(FIK_DIR, 'tunnel.log')
 BG_LOG_FILE = File.join(FIK_DIR, 'bg.log')
+AUDIT_LOG_FILE = File.join(FIK_DIR, 'audit.log')
 BG_STATUS_FILE = File.join(FIK_DIR, 'bg-status.json')
 BG_SESSION_NAME = 'fik-session'
 MAX_BODY_BYTES = 1024 * 1024
@@ -826,15 +827,30 @@ def print_banner(state)
   puts ''
 end
 
+def sanitize_log_token(val, max_len = 80)
+  cleaned = val.to_s.gsub(/[^\x21-\x7e]/, '')[0, max_len]
+  cleaned.nil? || cleaned.empty? ? '-' : cleaned
+end
+
+def append_audit_log(status, duration_ms, method, pathname, detail, ip)
+  ensure_dirs
+  ts = Time.now.utc.strftime('%Y-%m-%dT%H:%M:%S.%3NZ')
+  line = "#{ts} #{status} #{duration_ms}ms #{sanitize_log_token(method, 12)} #{sanitize_log_token(pathname, 120)} #{sanitize_log_token(detail, 80)} #{sanitize_log_token(ip, 64)}\n"
+  File.open(AUDIT_LOG_FILE, File::WRONLY | File::CREAT | File::APPEND, 0o600) { |f| f.write(line) }
+rescue StandardError
+  nil
+end
+
 def parse_args(argv)
   command = 'start'
-  flags = { read_only: false, no_shell: false, no_tunnel: false, keepalive: false, background: false, bg_child: false, show_key: false, port: 0, home: Dir.home, key: '' }
+  flags = { read_only: false, no_shell: false, no_tunnel: false, keepalive: false, background: false, bg_child: false, show_key: false, port: 0, home: Dir.home, key: '', log_target: 'audit', log_lines: 50 }
   i = 0
   while i < argv.length
     tok = argv[i]
     case tok
-    when 'start', 'stop', 'status', 'restart', 'doctor', 'uninstall', 'help', 'serve', 'version' then command = tok
-    when 'fik' then nil
+    when 'start', 'stop', 'status', 'restart', 'doctor', 'logs', 'update', 'uninstall', 'help', 'serve', 'version' then command = tok
+    when 'audit', 'server', 'tunnel', 'bg', 'fik'
+      flags[:log_target] = tok if command == 'logs'
     when '--read-only' then flags[:read_only] = true
     when '--no-shell' then flags[:no_shell] = true
     when '--no-tunnel' then flags[:no_tunnel] = true
@@ -842,6 +858,12 @@ def parse_args(argv)
     when '--background', '--bg' then flags[:background] = true
     when '--bg-child' then flags[:bg_child] = true
     when '--show-key' then flags[:show_key] = true
+    when '-n', '--lines'
+      i += 1
+      n = Integer(argv[i])
+      raise 'Invalid --lines value. Use 1-500.' if n < 1 || n > 500
+
+      flags[:log_lines] = n
     when '--port'
       i += 1
       p = Integer(argv[i])
@@ -875,20 +897,30 @@ def run_serve(flags)
     AccessLog: []
   )
   server.mount_proc('/') do |req, res|
-    if req.path == '/health' && req.request_method == 'GET'
-      send_json(res, 200, { ok: true, service: 'fik' })
-      next
-    end
-    unless verify_bearer(req, config[:api_key])
-      send_json(res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <api_key>.' })
-      next
-    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    detail = '-'
     begin
+      if req.path == '/health' && req.request_method == 'GET'
+        send_json(res, 200, { ok: true, service: 'fik' })
+        next
+      end
+      unless verify_bearer(req, config[:api_key])
+        send_json(res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <api_key>.' })
+        next
+      end
       case [req.request_method, req.path]
       when ['GET', '/mcp']
         send_json(res, 200, { name: 'fik-host', version: VERSION, transport: 'streamable-http', tools: tool_definitions(config).map { |t| t[:name] } })
       when ['POST', '/mcp']
-        reply = handle_mcp_rpc(config, read_json_body(req))
+        body = read_json_body(req)
+        if body['method'].is_a?(String)
+          detail = if body['method'] == 'tools/call' && body['params'].is_a?(Hash) && body['params']['name'].is_a?(String)
+                     "tools/call:#{body['params']['name']}"
+                   else
+                     body['method']
+                   end
+        end
+        reply = handle_mcp_rpc(config, body)
         if reply.nil?
           res.status = 204
           res.body = ''
@@ -924,6 +956,15 @@ def run_serve(flags)
       end
     rescue StandardError => e
       send_json(res, 400, { error: e.message })
+    ensure
+      unless req.path == '/health' && req.request_method == 'GET'
+        elapsed_ms = [(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000, 0].max.to_i
+        cf_ip = req['cf-connecting-ip'].to_s.strip
+        xff = req['x-forwarded-for'].to_s.split(',').first.to_s.strip
+        remote = req.peeraddr&.[](3).to_s
+        ip = !cf_ip.empty? ? cf_ip : (!xff.empty? ? xff : remote)
+        append_audit_log(res.status, elapsed_ms, req.request_method, req.path, detail, ip)
+      end
     end
   end
   actual_port = server.config[:Port]
@@ -1170,6 +1211,54 @@ def run_uninstall
   puts '[fik] Uninstalled cleanly.'
 end
 
+def run_logs(flags)
+  targets = {
+    'audit' => AUDIT_LOG_FILE,
+    'server' => SERVER_LOG_FILE,
+    'tunnel' => TUNNEL_LOG_FILE,
+    'bg' => BG_LOG_FILE,
+    'fik' => LOG_FILE
+  }
+  key = flags[:log_target] || 'audit'
+  file_path = targets[key]
+  raise "Unknown log target: #{key}. Use audit, server, tunnel, bg, or fik." unless file_path
+
+  unless File.exist?(file_path)
+    puts "[fik] No #{key} log entries yet (#{file_path})."
+    return
+  end
+  content = read_log_tail(file_path, flags[:log_lines] || 50)
+  if content.empty?
+    puts "[fik] #{key} log is empty (#{file_path})."
+    return
+  end
+  puts content
+end
+
+def run_update
+  runtime = ENV['FIK_RUNTIME'].to_s.empty? ? 'ruby' : ENV['FIK_RUNTIME']
+  install_url = 'https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh'
+  puts "[fik] Updating fik (runtime: #{runtime})..."
+  script = <<~SH
+    tmp=$(mktemp) || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    if command -v curl >/dev/null 2>&1; then
+      curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO "$tmp" "$1"
+    else
+      echo "[fik] Error: curl or wget is required to update." >&2
+      exit 1
+    fi
+    if command -v bash >/dev/null 2>&1; then bash "$tmp"; else sh "$tmp"; fi
+  SH
+  ok = system({ 'FIK_RUNTIME' => runtime }, 'sh', '-c', script, '_', install_url)
+  raise "Update failed (exit code #{$?.exitstatus || 1})." unless ok
+
+  state = read_state
+  puts '[fik] Active session is still running the previous version. Run "start fik" to restart with the updated CLI.' if state && process_alive?(state['serverPid'])
+end
+
 def print_help
   puts <<~HELP
     fik v#{VERSION} (ruby) - Instant MCP + REST API bridge for your web host
@@ -1181,7 +1270,9 @@ def print_help
       fik restart [options]   Rotate API key and open a fresh tunnel
       fik stop                Stop running server, tunnel, and background session
       fik status [--show-key] Check active server, tunnel, and background status
+      fik logs [target] [-n N] Tail audit (default), server, tunnel, bg, or fik log
       fik doctor              Diagnose PATH, curl -4, cloudflared, and auth health
+      fik update              Download and install the latest fik release
       uninstall fik           Stop fik and remove CLI files and state
       fik uninstall           Same as "uninstall fik"
       fik version             Print version
@@ -1220,6 +1311,8 @@ begin
   when 'stop' then puts(stop_existing_session ? '[fik] Stopped running server and tunnel.' : '[fik] No active session found.')
   when 'uninstall' then run_uninstall
   when 'doctor' then run_doctor
+  when 'logs' then run_logs(flags)
+  when 'update' then run_update
   when 'status'
     state = read_state
     if state.nil? || !process_alive?(state['serverPid'])

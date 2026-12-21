@@ -66,7 +66,9 @@ If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the 
 | `fik start [options]` | Same as `start fik` |
 | `fik restart [options]` | Rotate the API key and open a new tunnel |
 | `fik status [--show-key]` | Check active server, tunnel status, background mode, and URL |
+| `fik logs [target] [-n N]` | Tail `audit` (default, `~/.fik/audit.log`), `server`, `tunnel`, `bg`, or `fik` log |
 | `fik doctor` | Diagnose `PATH`, IPv4 vs default `curl`, `cloudflared`, background tools, `uapi`, and active tunnel health |
+| `fik update` | Download and install the latest `fik` release (preserving current runtime) |
 | `fik stop` | Stop the running server, tunnel, and any background session |
 | `uninstall fik` | Stop any active session and remove all `fik` files and shims |
 | `fik uninstall` | Same as `uninstall fik` |
