@@ -150,7 +150,7 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
     ['fik.rb', rbCli],
     ['cmd/fik/main.go', goCli],
   ] as const) {
-    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background', 'FIK_API_KEY', 'keyHash', 'Local /mcp auth', 'Public /mcp auth', 'audit.log', 'fik logs', 'fik update']) {
+    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background', 'FIK_API_KEY', 'keyHash', 'Local /mcp auth', 'Public /mcp auth', 'audit.log', 'fik logs', 'fik update', 'server/discover', '2026-07-28', 'MCP-Protocol-Version', '1.1.0']) {
       assert.ok(src.includes(token), `${label} missing ${token}`);
     }
   }
@@ -164,6 +164,14 @@ test('dry-run MCP handler enforces read-only and no-shell modes', () => {
     home: '',
   });
   assert.ok(initRes.result && !initRes.error);
+  assert.equal((initRes.result as { protocolVersion?: string }).protocolVersion, '2026-07-28');
+
+  const discoverRes = handleDryRunRpc(
+    { jsonrpc: '2.0', id: 10, method: 'server/discover', params: {} },
+    { readOnly: false, noShell: false, port: '', home: '' }
+  );
+  assert.equal((discoverRes.result as { resultType?: string }).resultType, 'complete');
+  assert.ok((discoverRes.result as { supportedVersions?: string[] }).supportedVersions?.includes('2026-07-28'));
 
   const readOnlyList = handleDryRunRpc(buildRpcPreset('tools/list'), {
     readOnly: true,

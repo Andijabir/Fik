@@ -14,6 +14,9 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string };
 }
 
+const SUPPORTED_MCP_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
+const LATEST_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0];
+
 export function buildRpcPreset(
   preset: 'initialize' | 'tools/list' | 'host_info' | 'fs_list' | 'fs_search' | 'log_tail' | 'cpanel_uapi'
 ): JsonRpcRequest {
@@ -24,8 +27,8 @@ export function buildRpcPreset(
         id: 1,
         method: 'initialize',
         params: {
-          protocolVersion: '2025-03-26',
-          clientInfo: { name: 'fik-tester', version: '1.0.0' },
+          protocolVersion: LATEST_MCP_VERSION,
+          clientInfo: { name: 'fik-tester', version: FIK_VERSION },
           capabilities: {},
         },
       };
@@ -90,12 +93,31 @@ export function handleDryRunRpc(raw: unknown, flags: FikFlags): JsonRpcResponse 
   const mode = flags.readOnly ? 'read-only' : flags.noShell ? 'no-shell' : 'full';
   const home = flags.home.trim() || '/home/exampleuser';
 
-  if (req.method === 'initialize') {
+  if (req.method === 'server/discover') {
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: '2025-03-26',
+        resultType: 'complete',
+        supportedVersions: SUPPORTED_MCP_VERSIONS,
+        capabilities: { tools: {} },
+        _meta: {
+          'io.modelcontextprotocol/serverInfo': { name: 'fik-host', version: FIK_VERSION },
+        },
+        ttlMs: 3600000,
+        cacheScope: 'private',
+      },
+    };
+  }
+
+  if (req.method === 'initialize') {
+    const requested = typeof req.params?.protocolVersion === 'string' ? req.params.protocolVersion : '';
+    const negotiated = SUPPORTED_MCP_VERSIONS.includes(requested) ? requested : '2025-03-26';
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: negotiated,
         capabilities: { tools: {} },
         serverInfo: { name: 'fik-host', version: FIK_VERSION },
       },

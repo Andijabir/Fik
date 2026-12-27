@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 REPO_URL = "https://github.com/Andijabir/Fik"
 FIK_DIR = Path.home() / ".fik"
 BIN_DIR = FIK_DIR / "bin"
@@ -704,6 +704,9 @@ def execute_tool(config: dict[str, Any], name: str, args: dict[str, Any]) -> Any
     raise ValueError(f"Unknown tool: {name}")
 
 
+SUPPORTED_MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
+
+
 def handle_mcp_rpc(config: dict[str, Any], payload: Any) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request."}}
@@ -711,12 +714,29 @@ def handle_mcp_rpc(config: dict[str, Any], payload: Any) -> dict[str, Any] | Non
     method = payload.get("method")
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
     try:
-        if method == "initialize":
+        if method == "server/discover":
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": "2025-03-26",
+                    "resultType": "complete",
+                    "supportedVersions": SUPPORTED_MCP_VERSIONS,
+                    "capabilities": {"tools": {}},
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": {"name": "fik-host", "version": VERSION},
+                    },
+                    "ttlMs": 3600000,
+                    "cacheScope": "private",
+                },
+            }
+        if method == "initialize":
+            req_ver = params.get("protocolVersion") if isinstance(params.get("protocolVersion"), str) else ""
+            negotiated = req_ver if req_ver in SUPPORTED_MCP_VERSIONS else "2025-03-26"
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": negotiated,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "fik-host", "version": VERSION},
                 },
@@ -761,6 +781,9 @@ def make_handler(config: dict[str, Any]):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
+            mcp_proto = getattr(self, "_mcp_proto_header", "")
+            if mcp_proto:
+                self.send_header("MCP-Protocol-Version", mcp_proto)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -780,6 +803,7 @@ def make_handler(config: dict[str, Any]):
         def handle_request(self, method: str) -> None:
             started = time.monotonic()
             self._audit_status = 0
+            self._mcp_proto_header = ""
             detail = "-"
             parsed = urllib.parse.urlparse(self.path)
             pathname = parsed.path
@@ -795,11 +819,14 @@ def make_handler(config: dict[str, Any]):
                     return
 
                 if pathname == "/mcp":
+                    req_proto = (self.headers.get("MCP-Protocol-Version") or "").strip()
+                    self._mcp_proto_header = req_proto if req_proto in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[0]
                     if method == "GET":
                         self.send_json(200, {
                             "name": "fik-host",
                             "version": VERSION,
                             "transport": "streamable-http",
+                            "protocolVersions": SUPPORTED_MCP_VERSIONS,
                             "tools": [t["name"] for t in get_tool_definitions(config)],
                         })
                         return
@@ -816,6 +843,7 @@ def make_handler(config: dict[str, Any]):
                         if reply is None:
                             self._audit_status = 204
                             self.send_response(204)
+                            self.send_header("MCP-Protocol-Version", self._mcp_proto_header)
                             self.end_headers()
                             return
                         self.send_json(200, reply)

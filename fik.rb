@@ -17,7 +17,7 @@ require 'timeout'
 require 'uri'
 require 'webrick'
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 REPO_URL = 'https://github.com/Andijabir/Fik'
 FIK_DIR = File.join(Dir.home, '.fik')
 BIN_DIR = File.join(FIK_DIR, 'bin')
@@ -487,6 +487,8 @@ def execute_tool(config, name, args)
   end
 end
 
+SUPPORTED_MCP_VERSIONS = %w[2026-07-28 2025-11-25 2025-06-18 2025-03-26].freeze
+
 def handle_mcp_rpc(config, payload)
   unless payload.is_a?(Hash) && payload['jsonrpc'] == '2.0'
     return { jsonrpc: '2.0', id: nil, error: { code: -32_600, message: 'Invalid JSON-RPC 2.0 request.' } }
@@ -497,8 +499,23 @@ def handle_mcp_rpc(config, payload)
   params = payload['params'].is_a?(Hash) ? payload['params'] : {}
 
   case method
+  when 'server/discover'
+    {
+      jsonrpc: '2.0',
+      id: id,
+      result: {
+        resultType: 'complete',
+        supportedVersions: SUPPORTED_MCP_VERSIONS,
+        capabilities: { tools: {} },
+        _meta: { 'io.modelcontextprotocol/serverInfo' => { name: 'fik-host', version: VERSION } },
+        ttlMs: 3_600_000,
+        cacheScope: 'private'
+      }
+    }
   when 'initialize'
-    { jsonrpc: '2.0', id: id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fik-host', version: VERSION } } }
+    req_ver = params['protocolVersion'].is_a?(String) ? params['protocolVersion'] : ''
+    negotiated = SUPPORTED_MCP_VERSIONS.include?(req_ver) ? req_ver : '2025-03-26'
+    { jsonrpc: '2.0', id: id, result: { protocolVersion: negotiated, capabilities: { tools: {} }, serverInfo: { name: 'fik-host', version: VERSION } } }
   when 'notifications/initialized'
     nil
   when 'ping'
@@ -908,9 +925,13 @@ def run_serve(flags)
         send_json(res, 401, { error: 'Unauthorized. Provide Authorization: Bearer <api_key>.' })
         next
       end
+      if req.path == '/mcp'
+        req_proto = req['mcp-protocol-version'].to_s.strip
+        res['MCP-Protocol-Version'] = SUPPORTED_MCP_VERSIONS.include?(req_proto) ? req_proto : SUPPORTED_MCP_VERSIONS[0]
+      end
       case [req.request_method, req.path]
       when ['GET', '/mcp']
-        send_json(res, 200, { name: 'fik-host', version: VERSION, transport: 'streamable-http', tools: tool_definitions(config).map { |t| t[:name] } })
+        send_json(res, 200, { name: 'fik-host', version: VERSION, transport: 'streamable-http', protocolVersions: SUPPORTED_MCP_VERSIONS, tools: tool_definitions(config).map { |t| t[:name] } })
       when ['POST', '/mcp']
         body = read_json_body(req)
         if body['method'].is_a?(String)

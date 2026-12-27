@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// fik v1.0.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+// fik v1.1.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 // Requires Node.js 18+. Designed for cPanel, Plesk, DirectAdmin, and standard Linux/macOS shells.
 
 import http from 'node:http';
@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const FIK_DIR = path.join(os.homedir(), '.fik');
 const BIN_DIR = path.join(FIK_DIR, 'bin');
 const STATE_FILE = path.join(FIK_DIR, 'state.json');
@@ -884,6 +884,8 @@ async function executeTool(config, name, args = {}) {
   }
 }
 
+const SUPPORTED_MCP_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
+
 async function handleMcpRpc(config, payload) {
   if (!payload || typeof payload !== 'object' || payload.jsonrpc !== '2.0') {
     return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request.' } };
@@ -891,12 +893,30 @@ async function handleMcpRpc(config, payload) {
   const { id = null, method, params = {} } = payload;
 
   try {
-    if (method === 'initialize') {
+    if (method === 'server/discover') {
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: '2025-03-26',
+          resultType: 'complete',
+          supportedVersions: SUPPORTED_MCP_VERSIONS,
+          capabilities: { tools: {} },
+          _meta: {
+            'io.modelcontextprotocol/serverInfo': { name: 'fik-host', version: VERSION },
+          },
+          ttlMs: 3600000,
+          cacheScope: 'private',
+        },
+      };
+    }
+    if (method === 'initialize') {
+      const requested = params && typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
+      const negotiated = SUPPORTED_MCP_VERSIONS.includes(requested) ? requested : '2025-03-26';
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: negotiated,
           capabilities: { tools: {} },
           serverInfo: { name: 'fik-host', version: VERSION },
         },
@@ -986,11 +1006,14 @@ function createServer(config) {
 
     try {
       if (pathname === '/mcp') {
+        const reqProto = typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'].trim() : '';
+        res.setHeader('MCP-Protocol-Version', SUPPORTED_MCP_VERSIONS.includes(reqProto) ? reqProto : SUPPORTED_MCP_VERSIONS[0]);
         if (req.method === 'GET') {
           return sendJson(res, 200, {
             name: 'fik-host',
             version: VERSION,
             transport: 'streamable-http',
+            protocolVersions: SUPPORTED_MCP_VERSIONS,
             tools: getToolDefinitions(config).map((t) => t.name),
           });
         }

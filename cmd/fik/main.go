@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	version        = "1.0.0"
+	version        = "1.1.0"
 	repoURL        = "https://github.com/Andijabir/Fik"
 	bgSessionName  = "fik-session"
 	maxBodyBytes   = 1024 * 1024
@@ -869,6 +869,17 @@ func executeTool(cfg config, name string, args map[string]any) (any, error) {
 	}
 }
 
+var supportedMCPVersions = []string{"2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"}
+
+func isSupportedMCPVersion(v string) bool {
+	for _, s := range supportedMCPVersions {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
 func handleMcpRPC(cfg config, payload map[string]any) map[string]any {
 	if payload["jsonrpc"] != "2.0" {
 		return map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "Invalid JSON-RPC 2.0 request."}}
@@ -877,9 +888,25 @@ func handleMcpRPC(cfg config, payload map[string]any) map[string]any {
 	method, _ := payload["method"].(string)
 	params, _ := payload["params"].(map[string]any)
 	switch method {
-	case "initialize":
+	case "server/discover":
 		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-			"protocolVersion": "2025-03-26",
+			"resultType":        "complete",
+			"supportedVersions": supportedMCPVersions,
+			"capabilities":      map[string]any{"tools": map[string]any{}},
+			"_meta": map[string]any{
+				"io.modelcontextprotocol/serverInfo": map[string]any{"name": "fik-host", "version": version},
+			},
+			"ttlMs":      3600000,
+			"cacheScope": "private",
+		}}
+	case "initialize":
+		reqVer, _ := params["protocolVersion"].(string)
+		negotiated := "2025-03-26"
+		if isSupportedMCPVersion(reqVer) {
+			negotiated = reqVer
+		}
+		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+			"protocolVersion": negotiated,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "fik-host", "version": version},
 		}}
@@ -1564,6 +1591,14 @@ func runServe(f flags) error {
 			sendJSON(w, 401, map[string]any{"error": "Unauthorized. Provide Authorization: Bearer <api_key>."})
 			return
 		}
+		if r.URL.Path == "/mcp" {
+			reqProto := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
+			if isSupportedMCPVersion(reqProto) {
+				w.Header().Set("MCP-Protocol-Version", reqProto)
+			} else {
+				w.Header().Set("MCP-Protocol-Version", supportedMCPVersions[0])
+			}
+		}
 		var out any
 		var err error
 		switch {
@@ -1574,7 +1609,7 @@ func runServe(f flags) error {
 					names = append(names, n)
 				}
 			}
-			sendJSON(w, 200, map[string]any{"name": "fik-host", "version": version, "transport": "streamable-http", "tools": names})
+			sendJSON(w, 200, map[string]any{"name": "fik-host", "version": version, "transport": "streamable-http", "protocolVersions": supportedMCPVersions, "tools": names})
 			return
 		case r.URL.Path == "/mcp" && r.Method == http.MethodPost:
 			body, bErr := readJSONBody(r)

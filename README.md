@@ -33,7 +33,7 @@ curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubu
 To publish static Go binaries automatically via GitHub Actions (`.github/workflows/release.yml`), push a version tag:
 
 ```bash
-git tag v1.0.0 && git push --tags
+git tag v1.1.0 && git push --tags
 ```
 
 Manual install (swap `fik.mjs` for `fik.py` or `fik.rb` as needed):
@@ -102,7 +102,7 @@ Both stop any running session/tunnel, remove `~/.fik`, remove `~/.local/bin/fik`
 
 ## MCP Tools & REST Endpoints
 
-All endpoints require `Authorization: Bearer <api_key>` (except `/health`). MCP uses Streamable HTTP JSON-RPC 2.0 at `/mcp`.
+All endpoints require `Authorization: Bearer <api_key>` (except `/health`). MCP uses Streamable HTTP JSON-RPC 2.0 at `/mcp` (`2026-07-28` with `server/discover`, plus backward-compatible `initialize` for `2025-11-25`, `2025-06-18`, and `2025-03-26`).
 
 | Tool | Method & Endpoint | Category |
 | --- | --- | --- |
