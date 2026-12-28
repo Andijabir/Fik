@@ -7,10 +7,14 @@ export async function POST(req: NextRequest) {
   let body: { url?: unknown; apiKey?: unknown; payload?: unknown };
   try {
     const text = await req.text();
-    if (text.length > MAX_PAYLOAD_BYTES) {
+    if (Buffer.byteLength(text, 'utf8') > MAX_PAYLOAD_BYTES) {
       return NextResponse.json({ error: 'Request payload is too large.' }, { status: 413 });
     }
-    body = JSON.parse(text);
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return NextResponse.json({ error: 'JSON body must be an object.' }, { status: 400 });
+    }
+    body = parsed;
   } catch {
     return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
   }

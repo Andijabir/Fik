@@ -260,7 +260,11 @@ func resolveConfinedPath(rootDir, rel string) (string, string, error) {
 		}
 		probe = parent
 	}
-	if realProbe, err := filepath.EvalSymlinks(probe); err == nil {
+	if _, statErr := os.Lstat(probe); statErr == nil {
+		realProbe, err := filepath.EvalSymlinks(probe)
+		if err != nil {
+			return "", "", errors.New("symlink target cannot be verified inside the configured host root directory")
+		}
 		if realProbe != realRoot && !strings.HasPrefix(realProbe, realRoot+string(filepath.Separator)) {
 			return "", "", errors.New("symlink escapes the configured host root directory")
 		}
@@ -961,6 +965,9 @@ func readJSONBody(r *http.Request) (map[string]any, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, errors.New("invalid JSON request body")
 	}
+	if out == nil {
+		return nil, errors.New("JSON body must be an object")
+	}
 	return out, nil
 }
 
@@ -1017,27 +1024,47 @@ func extractTgz(tgzPath, destDir string) error {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	const maxExtractBytes = 200 * 1024 * 1024
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			return errors.New("cloudflared binary not found in downloaded archive")
 		}
 		if err != nil {
 			return err
 		}
-		if filepath.Base(hdr.Name) != "cloudflared" {
+		if filepath.Base(hdr.Name) != "cloudflared" || hdr.Typeflag != tar.TypeReg {
 			continue
 		}
+		tmpTarget := filepath.Join(destDir, "cloudflared.tmp")
 		target := filepath.Join(destDir, "cloudflared")
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		out, err := os.OpenFile(tmpTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			_ = out.Close()
+		n, copyErr := io.Copy(out, io.LimitReader(tr, maxExtractBytes+1))
+		closeErr := out.Close()
+		if copyErr != nil {
+			_ = os.Remove(tmpTarget)
+			return copyErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(tmpTarget)
+			return closeErr
+		}
+		if n > maxExtractBytes {
+			_ = os.Remove(tmpTarget)
+			return errors.New("cloudflared archive entry exceeds size limit")
+		}
+		if n < 1024*1024 {
+			_ = os.Remove(tmpTarget)
+			return fmt.Errorf("extracted cloudflared binary is unexpectedly small (%d bytes)", n)
+		}
+		if err := os.Chmod(tmpTarget, 0o755); err != nil {
+			_ = os.Remove(tmpTarget)
 			return err
 		}
-		return out.Close()
+		return os.Rename(tmpTarget, target)
 	}
 }
 

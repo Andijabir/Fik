@@ -226,15 +226,28 @@ function resolveConfinedPath(rootDir, userPath = '.') {
     throw new Error('Path escapes the configured host root directory.');
   }
 
-  // Verify symlinks for existing paths or nearest existing parent directory
+  // Verify symlinks for existing paths or nearest existing parent directory (including dangling symlinks)
   let probe = candidate;
-  while (!fs.existsSync(probe)) {
+  const entryExists = (p) => {
+    try {
+      fs.lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  while (!entryExists(probe)) {
     const parent = path.dirname(probe);
     if (parent === probe) break;
     probe = parent;
   }
-  if (fs.existsSync(probe)) {
-    const realProbe = fs.realpathSync(probe);
+  if (entryExists(probe)) {
+    let realProbe;
+    try {
+      realProbe = fs.realpathSync(probe);
+    } catch {
+      throw new Error('Symlink target cannot be verified inside the configured host root directory.');
+    }
     if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
       throw new Error('Symlink escapes the configured host root directory.');
     }
@@ -263,7 +276,12 @@ async function readJsonBody(req) {
         return;
       }
       try {
-        resolve(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new Error('JSON body must be an object.'));
+          return;
+        }
+        resolve(parsed);
       } catch {
         reject(new Error('Invalid JSON request body.'));
       }
@@ -750,7 +768,14 @@ function runFsDelete(config, relPath, recursive = false) {
   if (target === realRoot) {
     throw new Error('Refusing to delete the configured host root directory.');
   }
-  if (!fs.existsSync(target)) {
+  let exists = false;
+  try {
+    fs.lstatSync(target);
+    exists = true;
+  } catch {
+    exists = false;
+  }
+  if (!exists) {
     throw new Error('Path does not exist.');
   }
   fs.rmSync(target, { recursive: Boolean(recursive), force: false });

@@ -139,15 +139,23 @@ def resolve_confined_path(root_dir, rel_path = '.')
   end
 
   probe = candidate
-  until File.exist?(probe)
+  until File.exist?(probe) || File.symlink?(probe)
     parent = File.dirname(probe)
     break if parent == probe
 
     probe = parent
   end
 
-  if File.exist?(probe)
-    real_probe = File.realpath(probe)
+  if File.exist?(probe) || File.symlink?(probe)
+    if File.symlink?(probe) && !File.exist?(probe)
+      raise 'Symlink target cannot be verified inside the configured host root directory.'
+    end
+
+    begin
+      real_probe = File.realpath(probe)
+    rescue Errno::ENOENT, Errno::ELOOP
+      raise 'Symlink target cannot be verified inside the configured host root directory.'
+    end
     unless real_probe == real_root || real_probe.start_with?(real_root + File::SEPARATOR)
       raise 'Symlink escapes the configured host root directory.'
     end

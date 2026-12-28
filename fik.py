@@ -173,13 +173,18 @@ def resolve_confined_path(root_dir: str, rel_path: str = ".") -> tuple[Path, Pat
         raise ValueError("Path escapes the configured host root directory.")
 
     probe = candidate
-    while not probe.exists():
+    while not os.path.lexists(str(probe)):
         parent = probe.parent
         if parent == probe:
             break
         probe = parent
-    if probe.exists():
-        real_probe = os.path.realpath(str(probe))
+    if os.path.lexists(str(probe)):
+        if probe.is_symlink() and not os.path.exists(str(probe)):
+            raise ValueError("Symlink target cannot be verified inside the configured host root directory.")
+        try:
+            real_probe = os.path.realpath(str(probe))
+        except OSError as exc:
+            raise ValueError("Symlink target cannot be verified inside the configured host root directory.") from exc
         if real_probe != root_str and not real_probe.startswith(root_str + os.sep):
             raise ValueError("Symlink escapes the configured host root directory.")
 
@@ -790,6 +795,8 @@ def make_handler(config: dict[str, Any]):
 
         def read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or 0)
+            if length < 0:
+                raise ValueError("Invalid Content-Length header.")
             if length > MAX_BODY_BYTES:
                 raise ValueError("Request body exceeds 1 MB limit.")
             raw = self.rfile.read(length) if length > 0 else b""
@@ -979,8 +986,34 @@ def resolve_cloudflared() -> str:
         tgz = BIN_DIR / f"{asset}.tmp"
         download_binary(url, tgz)
         try:
+            max_extract_bytes = 200 * 1024 * 1024
+            extracted = False
+            tmp = BIN_DIR / "cloudflared.tmp"
             with tarfile.open(tgz, "r:gz") as tf:
-                tf.extractall(BIN_DIR)
+                for member in tf.getmembers():
+                    if os.path.basename(member.name) != "cloudflared" or not member.isfile():
+                        continue
+                    if member.size > max_extract_bytes:
+                        raise RuntimeError("cloudflared archive entry exceeds size limit.")
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    try:
+                        with open(tmp, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                    finally:
+                        src.close()
+                    if tmp.stat().st_size < 1024 * 1024:
+                        size = tmp.stat().st_size
+                        tmp.unlink(missing_ok=True)
+                        raise RuntimeError(f"Extracted cloudflared binary is unexpectedly small ({size} bytes).")
+                    os.chmod(tmp, 0o755)
+                    tmp.replace(local_bin)
+                    extracted = True
+                    break
+            if not extracted:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("cloudflared binary not found in downloaded archive.")
         finally:
             tgz.unlink(missing_ok=True)
     else:
