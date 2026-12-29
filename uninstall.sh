@@ -59,4 +59,12 @@ if [ -f "${BIN_DIR}/fik" ]; then
   echo "[fik] Removed ${BIN_DIR}/fik"
 fi
 
+for name in fik start uninstall; do
+  link="/usr/local/bin/${name}"
+  if [ -L "${link}" ] && [ "$(readlink "${link}" 2>/dev/null || true)" = "${BIN_DIR}/${name}" ]; then
+    rm -f "${link}"
+    echo "[fik] Removed ${link}"
+  fi
+done
+
 echo "[fik] Uninstalled cleanly."

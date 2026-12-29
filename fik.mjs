@@ -1949,6 +1949,18 @@ function runUninstall() {
   } else if (path.basename(scriptPath) === 'fik' || path.basename(scriptPath) === 'fik.mjs') {
     removeFileIfMatches(scriptPath, null);
   }
+  for (const name of ['fik', 'start', 'uninstall']) {
+    const linkPath = path.join('/usr/local/bin', name);
+    const expectedTarget = path.join(binDir, name);
+    try {
+      if (fs.lstatSync(linkPath).isSymbolicLink() && fs.readlinkSync(linkPath) === expectedTarget) {
+        fs.unlinkSync(linkPath);
+        console.log(`[fik] Removed ${linkPath}`);
+      }
+    } catch {
+      // Link absent or not owned by fik
+    }
+  }
   console.log('[fik] Uninstalled cleanly.');
 }
 

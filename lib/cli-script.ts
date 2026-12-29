@@ -1952,6 +1952,18 @@ function runUninstall() {
   } else if (path.basename(scriptPath) === 'fik' || path.basename(scriptPath) === 'fik.mjs') {
     removeFileIfMatches(scriptPath, null);
   }
+  for (const name of ['fik', 'start', 'uninstall']) {
+    const linkPath = path.join('/usr/local/bin', name);
+    const expectedTarget = path.join(binDir, name);
+    try {
+      if (fs.lstatSync(linkPath).isSymbolicLink() && fs.readlinkSync(linkPath) === expectedTarget) {
+        fs.unlinkSync(linkPath);
+        console.log(\`[fik] Removed \${linkPath}\`);
+      }
+    } catch {
+      // Link absent or not owned by fik
+    }
+  }
   console.log('[fik] Uninstalled cleanly.');
 }
 
@@ -2090,10 +2102,10 @@ download_file() {
   local dest="$2"
   local err=""
   if command -v curl >/dev/null 2>&1; then
-    if curl -4 -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+    if curl -4 -fsSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
       return 0
     fi
-    if curl -fSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
+    if curl -fsSL --show-error --connect-timeout 10 --max-time 45 "$url" -o "$dest" </dev/null; then
       return 0
     fi
     err="curl failed for $url"
@@ -2295,17 +2307,45 @@ mv -f "\${TMP_DIR}/fik" "\${BIN_DIR}/fik"
 mv -f "\${TMP_DIR}/start" "\${BIN_DIR}/start"
 mv -f "\${TMP_DIR}/uninstall" "\${BIN_DIR}/uninstall"
 
+GLOBAL_LINKED=0
+if [ "$(id -u)" -eq 0 ] && [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+  linked_count=0
+  for name in fik start uninstall; do
+    target="\${BIN_DIR}/\${name}"
+    link="/usr/local/bin/\${name}"
+    if [ ! -e "\${link}" ] && [ ! -L "\${link}" ]; then
+      ln -s "\${target}" "\${link}"
+      linked_count=$((linked_count + 1))
+    elif [ -L "\${link}" ] && [ "$(readlink "\${link}" 2>/dev/null || true)" = "\${target}" ]; then
+      ln -sf "\${target}" "\${link}"
+      linked_count=$((linked_count + 1))
+    fi
+  done
+  if [ "\${linked_count}" -eq 3 ]; then
+    case ":\${PATH}:" in
+      *":/usr/local/bin:"*) GLOBAL_LINKED=1 ;;
+    esac
+  fi
+fi
+
 case ":\${PATH}:" in
   *":\${BIN_DIR}:"*) ;;
   *)
-    for rc in "\${HOME_DIR}/.bashrc" "\${HOME_DIR}/.bash_profile" "\${HOME_DIR}/.zshrc" "\${HOME_DIR}/.profile"; do
-      if [ -f "\${rc}" ] && ! grep -q '\.local/bin' "\${rc}"; then
-        printf '\\nexport PATH="$HOME/.local/bin:$PATH"\\n' >> "\${rc}"
-      fi
-    done
-    echo ""
-    echo "Added ~/.local/bin to your shell profile. Run this once in your current shell:"
-    echo "  export PATH=\\"\\$HOME/.local/bin:\\$PATH\\""
+    if [ "\${GLOBAL_LINKED}" -eq 1 ]; then
+      echo ""
+      echo "Linked fik, start, and uninstall into /usr/local/bin (ready in fresh shells and notebooks)."
+    else
+      for rc in "\${HOME_DIR}/.bashrc" "\${HOME_DIR}/.bash_profile" "\${HOME_DIR}/.zshrc" "\${HOME_DIR}/.profile"; do
+        if [ -f "\${rc}" ] && ! grep -q '\.local/bin' "\${rc}"; then
+          printf '\\nexport PATH="$HOME/.local/bin:$PATH"\\n' >> "\${rc}"
+        fi
+      done
+      echo ""
+      echo "Added ~/.local/bin to your shell profile. Run this once in your current shell:"
+      echo "  export PATH=\\"\\$HOME/.local/bin:\\$PATH\\""
+      echo "Or run directly (works in notebook/fresh subshells):"
+      echo "  \${BIN_DIR}/start fik --background"
+    fi
     ;;
 esac
 
@@ -2382,6 +2422,14 @@ if [ -f "\${BIN_DIR}/fik" ]; then
   rm -f "\${BIN_DIR}/fik"
   echo "[fik] Removed \${BIN_DIR}/fik"
 fi
+
+for name in fik start uninstall; do
+  link="/usr/local/bin/\${name}"
+  if [ -L "\${link}" ] && [ "$(readlink "\${link}" 2>/dev/null || true)" = "\${BIN_DIR}/\${name}" ]; then
+    rm -f "\${link}"
+    echo "[fik] Removed \${link}"
+  fi
+done
 
 echo "[fik] Uninstalled cleanly."
 `;

@@ -163,6 +163,10 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
   assert.ok(pyCli.includes('member.isfile()') && !pyCli.includes('extractall'));
   assert.ok(rbCli.includes('Dir.mktmpdir') && rbCli.includes("'-tvzf'"));
   assert.ok(goCli.includes('tar.TypeReg') && goCli.includes('io.LimitReader'));
+  assert.ok(install.includes('curl -4 -fsSL --show-error') && install.includes('/usr/local/bin'));
+  assert.ok(uninstall.includes('/usr/local/bin'));
+  assert.ok(cli.includes('/usr/local/bin') && pyCli.includes('/usr/local/bin') && rbCli.includes('/usr/local/bin') && goCli.includes('/usr/local/bin'));
+  assert.ok(pyCli.includes('line_buffering=True') && pyCli.includes('PYTHONUNBUFFERED'));
 });
 
 test('dry-run MCP handler enforces read-only and no-shell modes', () => {

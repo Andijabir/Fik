@@ -1263,6 +1263,14 @@ def run_uninstall
   puts "[fik] Removed #{File.join(bin_dir, 'start')}" if remove_if_matches(File.join(bin_dir, 'start'), '# fik-start-shim')
   puts "[fik] Removed #{File.join(bin_dir, 'uninstall')}" if remove_if_matches(File.join(bin_dir, 'uninstall'), '# fik-uninstall-shim')
   puts "[fik] Removed #{File.join(bin_dir, 'fik')}" if remove_if_matches(File.join(bin_dir, 'fik'), nil)
+  %w[fik start uninstall].each do |name|
+    link_path = File.join('/usr/local/bin', name)
+    expected = File.join(bin_dir, name)
+    next unless File.symlink?(link_path) && File.readlink(link_path) == expected
+
+    File.delete(link_path)
+    puts "[fik] Removed #{link_path}"
+  end
   puts '[fik] Uninstalled cleanly.'
 end
 

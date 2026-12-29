@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fik v1.0.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+"""fik v1.1.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 Requires Python 3.8+ (standard library only). Designed for cPanel, Plesk, DirectAdmin, and Linux/macOS shells.
 """
 
@@ -30,6 +30,12 @@ from typing import Any
 
 VERSION = "1.1.0"
 REPO_URL = "https://github.com/Andijabir/Fik"
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
 FIK_DIR = Path.home() / ".fik"
 BIN_DIR = FIK_DIR / "bin"
 STATE_FILE = FIK_DIR / "state.json"
@@ -1203,21 +1209,23 @@ def launch_background(flags: dict[str, Any]) -> None:
     write_bg_status({"status": "launching", "method": method, "startedAt": time.time()})
 
     shell_wrap = 'log="$1"; shift; exec "$@" >"$log" 2>&1'
+    child_env = os.environ.copy()
+    child_env["PYTHONUNBUFFERED"] = "1"
     if method == "tmux":
         subprocess.run(["tmux", "kill-session", "-t", BG_SESSION_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.Popen(["tmux", "new-session", "-d", "-s", BG_SESSION_NAME, "--", "sh", "-c", shell_wrap, "_", str(BG_LOG_FILE), *child_args],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=child_env)
     elif method == "screen":
         subprocess.run(["screen", "-S", BG_SESSION_NAME, "-X", "quit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.Popen(["screen", "-dmS", BG_SESSION_NAME, "sh", "-c", shell_wrap, "_", str(BG_LOG_FILE), *child_args],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=child_env)
     else:
         with open(BG_LOG_FILE, "w", encoding="utf-8") as log_f:
             os.chmod(BG_LOG_FILE, 0o600)
             cmd = ["nohup", *child_args] if shutil.which("nohup") else child_args
-            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True, env=child_env)
 
-    print(f"[fik] Starting in background via {method}...")
+    print(f"[fik] Starting in background via {method}...", flush=True)
     deadline = time.time() + 240.0
     last_count = 0
     while time.time() < deadline:
@@ -1227,7 +1235,7 @@ def launch_background(flags: dict[str, Any]) -> None:
                 line = lines[last_count]
                 last_count += 1
                 if line.startswith("[fik] ") and not line.startswith("[fik] Error:"):
-                    print(line)
+                    print(line, flush=True)
         except OSError:
             pass
         st = read_state()
@@ -1612,6 +1620,15 @@ def run_uninstall() -> None:
         print(f"[fik] Removed {bin_dir / 'uninstall'}")
     if remove_if_matches(bin_dir / "fik", None):
         print(f"[fik] Removed {bin_dir / 'fik'}")
+    for name in ("fik", "start", "uninstall"):
+        link_path = Path("/usr/local/bin") / name
+        expected = str(bin_dir / name)
+        try:
+            if link_path.is_symlink() and os.readlink(str(link_path)) == expected:
+                link_path.unlink()
+                print(f"[fik] Removed {link_path}")
+        except OSError:
+            pass
     print("[fik] Uninstalled cleanly.")
 
 

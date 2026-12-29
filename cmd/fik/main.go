@@ -2128,6 +2128,17 @@ func runUninstall() {
 	if removeIfMatches(filepath.Join(binDir, "fik"), "") {
 		fmt.Printf("[fik] Removed %s\n", filepath.Join(binDir, "fik"))
 	}
+	for _, name := range []string{"fik", "start", "uninstall"} {
+		linkPath := filepath.Join("/usr/local/bin", name)
+		expected := filepath.Join(binDir, name)
+		if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Readlink(linkPath); err == nil && target == expected {
+				if err := os.Remove(linkPath); err == nil {
+					fmt.Printf("[fik] Removed %s\n", linkPath)
+				}
+			}
+		}
+	}
 	fmt.Println("[fik] Uninstalled cleanly.")
 }
 

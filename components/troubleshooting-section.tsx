@@ -31,6 +31,12 @@ const TROUBLESHOOTING_ITEMS = [
     cause: 'Outbound downloads to GitHub releases are throttled or blocked, or IPv6 stalled.',
     fix: `Run local-only to test:\nstart fik --no-tunnel\n\nOr download cloudflared manually to ~/.fik/bin/cloudflared and run:\nchmod +x ~/.fik/bin/cloudflared`,
   },
+  {
+    title: 'Running in Jupyter or Google Colab',
+    symptom: 'SyntaxError or start: command not found in notebook cells',
+    cause: 'Code cells run Python (not bash), and each ! shell call starts fresh without reloading your shell profile.',
+    fix: `!curl -4 -fsSL --show-error --connect-timeout 10 --max-time 60 ${FIK_RAW_BASE}/install.sh | bash\n!start fik --background\n\n# If not running as root, call directly:\n!~/.local/bin/start fik --background`,
+  },
 ];
 
 export function TroubleshootingSection() {
@@ -54,12 +60,10 @@ export function TroubleshootingSection() {
       </div>
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {TROUBLESHOOTING_ITEMS.map((item, idx) => (
+        {TROUBLESHOOTING_ITEMS.map((item) => (
           <div
             key={item.title}
-            className={`flex flex-col gap-2.5 rounded-lg border border-slate-200 bg-white p-4${
-              idx === TROUBLESHOOTING_ITEMS.length - 1 ? ' md:col-span-2' : ''
-            }`}
+            className="flex flex-col gap-2.5 rounded-lg border border-slate-200 bg-white p-4"
           >
             <div className="space-y-1">
               <h3 className="text-sm font-semibold text-slate-900">{item.title}</h3>
