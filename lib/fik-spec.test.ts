@@ -82,6 +82,10 @@ test('validateTryCloudflareUrl enforces SSRF allowlist', () => {
   assert.equal(validateTryCloudflareUrl('https://169.254.169.254/latest/meta-data').ok, false);
   assert.equal(validateTryCloudflareUrl('https://evil.example.com/mcp').ok, false);
   assert.equal(validateTryCloudflareUrl('https://foo.trycloudflare.com:8443/mcp').ok, false);
+  assert.equal(validateTryCloudflareUrl('https://user:pass@foo.trycloudflare.com/mcp').ok, false);
+  assert.equal(validateTryCloudflareUrl('https://[::1]/mcp').ok, false);
+  assert.equal(validateTryCloudflareUrl('https://foo.trycloudflare.com./mcp').ok, false);
+  assert.equal(validateTryCloudflareUrl('https://-bad.trycloudflare.com/mcp').ok, false);
 });
 
 test('generated CLI, installer, and uninstaller match repo files and safeguards', () => {
@@ -154,6 +158,11 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
       assert.ok(src.includes(token), `${label} missing ${token}`);
     }
   }
+
+  assert.ok(cli.includes('mkdtempSync') && cli.includes("'-tvzf'"));
+  assert.ok(pyCli.includes('member.isfile()') && !pyCli.includes('extractall'));
+  assert.ok(rbCli.includes('Dir.mktmpdir') && rbCli.includes("'-tvzf'"));
+  assert.ok(goCli.includes('tar.TypeReg') && goCli.includes('io.LimitReader'));
 });
 
 test('dry-run MCP handler enforces read-only and no-shell modes', () => {

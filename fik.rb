@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-# fik v1.0.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+# fik v1.1.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 # Requires Ruby 2.7+ (standard library only). Designed for cPanel, Plesk, DirectAdmin, and Linux/macOS shells.
 
 require 'digest'
@@ -14,6 +14,7 @@ require 'securerandom'
 require 'socket'
 require 'time'
 require 'timeout'
+require 'tmpdir'
 require 'uri'
 require 'webrick'
 
@@ -611,9 +612,34 @@ def resolve_cloudflared
   puts '[fik] cloudflared not found. Downloading binary (~40 MB) to ~/.fik/bin/...'
   if asset.end_with?('.tgz')
     tgz = File.join(BIN_DIR, "#{asset}.tmp")
-    download_binary(url, tgz)
-    system('tar', '-xzf', tgz, '-C', BIN_DIR) || raise('Failed to extract cloudflared archive.')
-    File.delete(tgz) if File.exist?(tgz)
+    begin
+      download_binary(url, tgz)
+      Dir.mktmpdir('.extract-', BIN_DIR) do |extract_dir|
+        list_out, _, status = Open3.capture3('tar', '-tvzf', tgz)
+        raise 'Failed to inspect cloudflared archive.' unless status.success?
+
+        entry = list_out.lines.map(&:strip).find do |line|
+          next false unless line.start_with?('-')
+
+          name = line.split.last.to_s
+          parts = name.split('/')
+          !name.start_with?('/') && !parts.include?('..') && File.basename(name) == 'cloudflared'
+        end
+        raise 'cloudflared binary not found in downloaded archive.' unless entry
+
+        entry_name = entry.split.last
+        system('tar', '-xzf', tgz, '-C', extract_dir, '--', entry_name) || raise('Failed to extract cloudflared archive.')
+        extracted = File.join(extract_dir, *entry_name.split('/'))
+        st = File.lstat(extracted)
+        raise 'Extracted cloudflared entry is not a regular file.' unless st.file? && !st.symlink?
+        raise "Extracted cloudflared binary has unexpected size (#{st.size} bytes)." if st.size < 1024 * 1024 || st.size > 200 * 1024 * 1024
+
+        File.chmod(0o755, extracted)
+        File.rename(extracted, local_bin)
+      end
+    ensure
+      File.delete(tgz) if File.exist?(tgz)
+    end
   else
     tmp = "#{local_bin}.tmp"
     download_binary(url, tmp)

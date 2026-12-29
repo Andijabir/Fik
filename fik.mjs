@@ -1215,9 +1215,39 @@ async function resolveCloudflared() {
   if (asset.endsWith('.tgz')) {
     const tgzPath = path.join(BIN_DIR, `${asset}.tmp`);
     await downloadBinary(downloadUrl, tgzPath);
+    const extractDir = fs.mkdtempSync(path.join(BIN_DIR, '.extract-'));
     try {
-      await execFileAsync('tar', ['-xzf', tgzPath, '-C', BIN_DIR], { timeout: 30000 });
+      const { stdout: listOut } = await execFileAsync('tar', ['-tvzf', tgzPath], { timeout: 15000 });
+      const lines = listOut.split(/\r?\n/).filter(Boolean);
+      let entryName = '';
+      for (const line of lines) {
+        if (!line.startsWith('-')) continue;
+        const match = line.match(/\s(\S+)$/);
+        if (!match) continue;
+        const candidate = match[1];
+        const parts = candidate.split('/');
+        if (candidate.startsWith('/') || parts.includes('..')) continue;
+        if (path.posix.basename(candidate) === 'cloudflared') {
+          entryName = candidate;
+          break;
+        }
+      }
+      if (!entryName) {
+        throw new Error('cloudflared binary not found in downloaded archive.');
+      }
+      await execFileAsync('tar', ['-xzf', tgzPath, '-C', extractDir, '--', entryName], { timeout: 30000 });
+      const extractedPath = path.join(extractDir, ...entryName.split('/'));
+      const lst = fs.lstatSync(extractedPath);
+      if (!lst.isFile() || lst.isSymbolicLink()) {
+        throw new Error('Extracted cloudflared entry is not a regular file.');
+      }
+      if (lst.size < 1024 * 1024 || lst.size > 200 * 1024 * 1024) {
+        throw new Error(`Extracted cloudflared binary has unexpected size (${lst.size} bytes).`);
+      }
+      fs.chmodSync(extractedPath, 0o755);
+      fs.renameSync(extractedPath, localBin);
     } finally {
+      try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch {}
       try { fs.unlinkSync(tgzPath); } catch {}
     }
   } else {
