@@ -34,8 +34,8 @@ const TROUBLESHOOTING_ITEMS = [
   {
     title: 'Running in Jupyter or Google Colab',
     symptom: 'SyntaxError or start: command not found in notebook cells',
-    cause: 'Code cells run Python (not bash), and each ! shell call starts fresh without reloading your shell profile.',
-    fix: `!curl -4 -fsSL --show-error --connect-timeout 10 --max-time 60 ${FIK_RAW_BASE}/install.sh | bash\n!start fik --background\n\n# If not running as root, call directly:\n!~/.local/bin/start fik --background`,
+    cause: 'Code cells run Python (not bash), and each ! call starts a fresh shell without reloading your profile. Root installs auto-link into /usr/local/bin; non-root notebooks need the full path or a one-time PATH update.',
+    fix: `!curl -4 -fsSL --show-error --connect-timeout 10 --max-time 60 ${FIK_RAW_BASE}/install.sh | bash\n!start fik --background\n\n# Non-root notebooks (run once in Python, or use !~/.local/bin/start fik):\nimport os\nos.environ["PATH"] = os.path.expanduser("~/.local/bin") + ":" + os.environ["PATH"]\n\n# Note: push repo changes to main so install.sh and fik update serve them.`,
   },
 ];
 

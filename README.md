@@ -46,6 +46,24 @@ curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubu
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+### Jupyter / Google Colab
+
+Code cells run Python (not bash), and each `!` call starts a fresh shell without loading your shell profile:
+
+```python
+!curl -4 -fsSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubusercontent.com/Andijabir/Fik/main/install.sh | bash
+!start fik --background
+```
+
+When running as `root` (as in Colab), `install.sh` links `fik`, `start`, and `uninstall` into `/usr/local/bin` automatically. On non-root notebooks, either call `!~/.local/bin/start fik --background` directly or run this once in Python:
+
+```python
+import os
+os.environ["PATH"] = os.path.expanduser("~/.local/bin") + ":" + os.environ["PATH"]
+```
+
+> Note: `install.sh` and `fik update` download directly from `main` on `Andijabir/Fik`. Push any local repo updates to `main` first so the one-liner and `fik update` serve the latest version.
+
 ## Usage
 
 Start the API, MCP server, and temporary Cloudflare Tunnel:
