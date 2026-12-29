@@ -150,6 +150,189 @@ test('fik.py enforces auth, MCP 2026-07-28, confinement, and negative Content-Le
   await runRuntimeSuite('py', 'python3', ['fik.py'], 19142);
 });
 
+async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], port: number) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), `fik-ui-${label}-`));
+  const home = path.join(base, 'home');
+  const root = path.join(base, 'root');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+
+  const key = `fik_${'c'.repeat(36)}`;
+  const initialPw = '482910';
+  const env = { ...process.env, HOME: home, FIK_API_KEY: key, FIK_UI_PASSWORD: initialPw };
+  const child = spawn(cmd, [...args, 'serve', '--port', String(port), '--home', root], {
+    env,
+    stdio: 'ignore',
+    detached: false,
+  });
+
+  try {
+    await waitHealth(port);
+    const req = async (method: string, p: string, body?: unknown, headers: Record<string, string> = {}) => {
+      const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+        method,
+        headers: {
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...headers,
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const text = await res.text();
+      let json: Record<string, unknown> | null = null;
+      try {
+        json = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        json = null;
+      }
+      return { status: res.status, text, json, headers: res.headers };
+    };
+
+    // Web UI HTML + security headers
+    const uiPage = await req('GET', '/');
+    assert.equal(uiPage.status, 200);
+    assert.ok(uiPage.headers.get('content-security-policy'), `${label} missing CSP`);
+    assert.equal(uiPage.headers.get('x-frame-options'), 'DENY');
+    assert.equal(uiPage.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(uiPage.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok(uiPage.text.includes('fik'), `${label} Web UI HTML missing fik`);
+
+    // Unauthenticated access rejected
+    assert.equal((await req('GET', '/ui/api/state')).status, 401);
+    assert.equal((await req('GET', '/ui/api/logs')).status, 401);
+
+    // Rate limit after 5 failed logins (using a distinct spoofed IP header so valid login below uses 127.0.0.1)
+    for (let i = 0; i < 5; i++) {
+      const fail = await req('POST', '/ui/api/login', { password: 'wrong' }, { 'X-Forwarded-For': '203.0.113.9' });
+      assert.equal(fail.status, 401);
+    }
+    const limited = await req('POST', '/ui/api/login', { password: initialPw }, { 'X-Forwarded-For': '203.0.113.9' });
+    assert.equal(limited.status, 429);
+    assert.ok(limited.headers.get('retry-after'));
+
+    // Valid login sets cookie and returns CSRF token
+    const login = await req('POST', '/ui/api/login', { password: initialPw });
+    assert.equal(login.status, 200);
+    const setCookie = login.headers.get('set-cookie') || '';
+    assert.match(setCookie, /fik_ui=[0-9a-f]+/i);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    const cookie = setCookie.split(';')[0];
+    let csrf = String(login.json?.csrf || '');
+    assert.ok(csrf.length > 0);
+
+    // CSRF required on authenticated POST
+    assert.equal((await req('POST', '/ui/api/permissions', { noSudo: true }, { Cookie: cookie })).status, 403);
+
+    // Password change validation + rotation
+    const shortPw = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: '123' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    assert.equal(shortPw.status, 400);
+    const changed = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'custom-password-1' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    assert.equal(changed.status, 200);
+    csrf = String(changed.json?.csrf || '');
+    assert.equal((await req('POST', '/ui/api/login', { password: initialPw })).status, 401);
+    const relogin = await req('POST', '/ui/api/login', { password: 'custom-password-1' });
+    assert.equal(relogin.status, 200);
+    const activeCookie = (relogin.headers.get('set-cookie') || '').split(';')[0];
+    csrf = String(relogin.json?.csrf || '');
+
+    const uiHdrs = { Cookie: activeCookie, 'X-FIK-CSRF': csrf };
+    const apiHdrs = { Authorization: `Bearer ${key}` };
+
+    // Live toggle noSudo
+    assert.equal((await req('POST', '/ui/api/permissions', { noSudo: true, noRoot: false, noShell: false, readOnly: false }, uiHdrs)).status, 200);
+    const okEcho = await req('POST', '/api/v1/shell/exec', { command: 'echo ok' }, apiHdrs);
+    assert.equal(okEcho.status, 200);
+    const blockedSudo = await req('POST', '/api/v1/shell/exec', { command: 'sudo id' }, apiHdrs);
+    assert.equal(blockedSudo.status, 400);
+    assert.match(blockedSudo.text, /no-sudo/i);
+
+    // Live toggle noRoot
+    assert.equal((await req('POST', '/ui/api/permissions', { noRoot: true }, uiHdrs)).status, 200);
+    const blockedEtc = await req('POST', '/api/v1/shell/exec', { command: 'cat /etc/passwd' }, apiHdrs);
+    assert.equal(blockedEtc.status, 400);
+    assert.match(blockedEtc.text, /no-root/i);
+    const blockedChown = await req('POST', '/api/v1/shell/exec', { command: 'chown nobody file' }, apiHdrs);
+    assert.equal(blockedChown.status, 400);
+    assert.equal((await req('POST', '/api/v1/shell/exec', { command: 'echo ok' }, apiHdrs)).status, 200);
+
+    // Live toggle noShell
+    assert.equal((await req('POST', '/ui/api/permissions', { noShell: true }, uiHdrs)).status, 200);
+    assert.equal((await req('POST', '/api/v1/shell/exec', { command: 'echo ok' }, apiHdrs)).status, 400);
+
+    // Live toggle readOnly
+    assert.equal((await req('POST', '/ui/api/permissions', { readOnly: true }, uiHdrs)).status, 200);
+    assert.equal((await req('POST', '/api/v1/fs/write', { path: 'x.txt', content: 'hi' }, apiHdrs)).status, 400);
+    assert.equal((await req('POST', '/api/v1/shell/exec', { command: 'echo ok' }, apiHdrs)).status, 400);
+
+    // Keepalive ping on / off
+    const pingOn = await req('POST', '/ui/api/keepalive', { mode: 'ping' }, uiHdrs);
+    assert.equal(pingOn.status, 200);
+    const ka = pingOn.json?.keepalive as { mode?: string; pingCount?: number; lastPingAt?: string };
+    assert.equal(ka?.mode, 'ping');
+    assert.ok((ka?.pingCount || 0) >= 1, `${label} expected pingCount >= 1`);
+    assert.ok(Boolean(ka?.lastPingAt), `${label} expected lastPingAt`);
+    const pingOff = await req('POST', '/ui/api/keepalive', { mode: 'off' }, uiHdrs);
+    assert.equal(pingOff.status, 200);
+    assert.equal((pingOff.json?.keepalive as { mode?: string })?.mode, 'off');
+
+    // Incoming request & command log captures exact date, command, and blocked reason
+    const logs = await req('GET', '/ui/api/logs?limit=50', undefined, { Cookie: activeCookie });
+    assert.equal(logs.status, 200);
+    const entries = (logs.json?.entries as Array<Record<string, unknown>>) || [];
+    assert.ok(entries.length >= 4);
+    for (const e of entries) {
+      assert.match(String(e.time || ''), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+    }
+    assert.ok(entries.some((e) => String(e.command || '').includes('echo ok')));
+    assert.ok(entries.some((e) => String(e.command || '').includes('sudo id') && e.blocked === true && /no-sudo/i.test(String(e.error || ''))));
+    assert.ok(!logs.text.includes(key) && !logs.text.includes('custom-password-1') && !logs.text.includes(initialPw));
+  } finally {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Already exited
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
+test('fik.mjs Web UI enforces auth, rate limit, CSRF, live permissions, keepalive, and audit logs', async () => {
+  await runWebUiSuite('node', process.execPath, ['fik.mjs'], 19143);
+});
+
+test('fik.py Web UI enforces auth, rate limit, CSRF, live permissions, keepalive, and audit logs', async () => {
+  await runWebUiSuite('py', 'python3', ['fik.py'], 19144);
+});
+
+test('fik.mjs and fik.py start --no-tunnel never persist plaintext uiPassword in state.json', () => {
+  for (const [label, cmd, args] of [
+    ['node', process.execPath, ['fik.mjs']],
+    ['py', 'python3', ['fik.py']],
+  ] as const) {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), `fik-start-${label}-`));
+    try {
+      const out = execFileSync(cmd, [...args, 'start', '--no-tunnel'], {
+        env: { ...process.env, HOME: tmpHome },
+        encoding: 'utf8',
+      });
+      const pwMatch = out.match(/Password:\s+(\d{6})/);
+      assert.ok(pwMatch, `${label} banner missing 6-digit password`);
+      const stRaw = fs.readFileSync(path.join(tmpHome, '.fik', 'state.json'), 'utf8');
+      const st = JSON.parse(stRaw) as Record<string, unknown>;
+      assert.equal('uiPassword' in st, false, `${label} persisted uiPassword in state.json`);
+      assert.equal(stRaw.includes(pwMatch[1]), false, `${label} leaked password value into state.json`);
+    } finally {
+      try {
+        execFileSync(cmd, [...args, 'stop'], { env: { ...process.env, HOME: tmpHome }, stdio: 'ignore' });
+      } catch {
+        // Ignore cleanup errors
+      }
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }
+});
+
 test('mcp-proxy rejects non-object JSON and oversized multi-byte UTF-8 payloads', async () => {
   for (const raw of ['null', '[]', '"text"']) {
     const req = new NextRequest('http://localhost:3000/api/mcp-proxy', {

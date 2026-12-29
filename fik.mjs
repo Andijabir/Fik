@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// fik v1.1.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+// fik v1.4.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 // Requires Node.js 18+. Designed for cPanel, Plesk, DirectAdmin, and standard Linux/macOS shells.
 
 import http from 'node:http';
@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
-const VERSION = '1.1.0';
+const VERSION = '1.4.0';
 const FIK_DIR = path.join(os.homedir(), '.fik');
 const BIN_DIR = path.join(FIK_DIR, 'bin');
 const STATE_FILE = path.join(FIK_DIR, 'state.json');
@@ -26,10 +26,18 @@ const BG_LOG_FILE = path.join(FIK_DIR, 'bg.log');
 const AUDIT_LOG_FILE = path.join(FIK_DIR, 'audit.log');
 const BG_STATUS_FILE = path.join(FIK_DIR, 'bg-status.json');
 const BG_SESSION_NAME = 'fik-session';
+const KA_SESSION_NAME = 'fik-keepalive';
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SHELL_OUTPUT = 128 * 1024;
 const MAX_SEARCH_FILES = 2000;
+const MAX_ACTIVITY_LOGS = 200;
+const UI_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const UI_LOGIN_WINDOW_MS = 60 * 1000;
+const UI_LOGIN_MAX_IP_FAILS = 5;
+const UI_LOGIN_MAX_GLOBAL_FAILS = 10;
+const NO_SUDO_RE = /(?:^|[;&|(\n\`]\s*)(?:sudo|su|doas|pkexec|visudo)(?=\s|$|[;&|)])/i;
+const NO_ROOT_RE = /(?:^|[;&|(\n\`]\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?=\s|$|[;&|)])|(?:\s|^)(?:\/etc|\/boot|\/sbin|\/proc|\/sys|\/dev\/(?:sd|nvme|vd|hd))(?:\/|\s|$)|rm\s+[^\n]*\s+\/(?:\s|$|\*)/i;
 const SKIP_SEARCH_DIRS = new Set(['node_modules', '.git', '.hg', '.svn']);
 
 function ensureDirs() {
@@ -90,11 +98,11 @@ function stopBackgroundSession(state) {
   const session = state.sessionName || BG_SESSION_NAME;
   if (state.backgroundMode === 'tmux') {
     try {
-      spawn('tmux', ['kill-session', '-t', session], { stdio: 'ignore' });
+      spawn('tmux', ['kill-session', '-t', session], { stdio: 'ignore' }).on('error', () => {});
     } catch {}
   } else if (state.backgroundMode === 'screen') {
     try {
-      spawn('screen', ['-S', session, '-X', 'quit'], { stdio: 'ignore' });
+      spawn('screen', ['-S', session, '-X', 'quit'], { stdio: 'ignore' }).on('error', () => {});
     } catch {}
   }
 }
@@ -107,9 +115,12 @@ function stopExistingSession() {
     isProcessAlive(state.serverPid) ||
     isProcessAlive(state.workerPid);
   killPid(state.workerPid);
+  killPid(state.keepalivePid);
   killPid(state.tunnelPid);
   killPid(state.serverPid);
   stopBackgroundSession(state);
+  try { spawn('tmux', ['kill-session', '-t', KA_SESSION_NAME], { stdio: 'ignore' }).on('error', () => {}); } catch {}
+  try { spawn('screen', ['-S', KA_SESSION_NAME, '-X', 'quit'], { stdio: 'ignore' }).on('error', () => {}); } catch {}
   try {
     fs.unlinkSync(STATE_FILE);
   } catch {
@@ -129,6 +140,8 @@ function parseArgs(argv) {
   const flags = {
     readOnly: false,
     noShell: false,
+    noSudo: false,
+    noRoot: false,
     noTunnel: false,
     keepalive: false,
     background: false,
@@ -158,6 +171,8 @@ function parseArgs(argv) {
     }
     if (token === '--read-only') flags.readOnly = true;
     else if (token === '--no-shell') flags.noShell = true;
+    else if (token === '--no-sudo') flags.noSudo = true;
+    else if (token === '--no-root') flags.noRoot = true;
     else if (token === '--no-tunnel') flags.noTunnel = true;
     else if (token === '--keepalive') flags.keepalive = true;
     else if (token === '--background' || token === '--bg') flags.background = true;
@@ -202,6 +217,97 @@ function sha256Hex(str) {
 
 function generateApiKey() {
   return `fik_${crypto.randomBytes(18).toString('hex')}`;
+}
+
+function generateUiPassword() {
+  return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+}
+
+function hashUiPassword(salt, password) {
+  return sha256Hex(`${salt}:${String(password)}`);
+}
+
+function verifyUiPassword(runtime, candidate) {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const actual = hashUiPassword(runtime.uiSalt, candidate);
+  return crypto.timingSafeEqual(sha256(actual), sha256(runtime.uiPassHash));
+}
+
+function parseCookies(req) {
+  const raw = req.headers['cookie'] || '';
+  const out = {};
+  if (typeof raw !== 'string') return out;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    out[k] = v;
+  }
+  return out;
+}
+
+function isHttpsRequest(req) {
+  const xfp = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (xfp.includes('https')) return true;
+  const cfv = String(req.headers['cf-visitor'] || '').toLowerCase();
+  return cfv.includes('https');
+}
+
+function getUiSession(req, runtime) {
+  const cookies = parseCookies(req);
+  const token = cookies['fik_ui'] || '';
+  if (!token) return null;
+  const sess = runtime.uiSessions.get(token);
+  if (!sess) return null;
+  if (Date.now() > sess.expiresAt) {
+    runtime.uiSessions.delete(token);
+    return null;
+  }
+  return { token, ...sess };
+}
+
+function checkLoginRateLimit(runtime, ip) {
+  const now = Date.now();
+  runtime.globalLoginFails = runtime.globalLoginFails.filter((t) => now - t < UI_LOGIN_WINDOW_MS);
+  if (runtime.globalLoginFails.length >= UI_LOGIN_MAX_GLOBAL_FAILS) return 60;
+  const list = (runtime.ipLoginFails.get(ip) || []).filter((t) => now - t < UI_LOGIN_WINDOW_MS);
+  runtime.ipLoginFails.set(ip, list);
+  if (list.length >= UI_LOGIN_MAX_IP_FAILS) return 60;
+  return 0;
+}
+
+function recordLoginFailure(runtime, ip) {
+  const now = Date.now();
+  runtime.globalLoginFails.push(now);
+  const list = runtime.ipLoginFails.get(ip) || [];
+  list.push(now);
+  runtime.ipLoginFails.set(ip, list);
+}
+
+function currentModeLabel(config) {
+  if (config.readOnly) return 'read-only';
+  if (config.noShell) return 'no-shell';
+  const extras = [];
+  if (config.noSudo) extras.push('no-sudo');
+  if (config.noRoot) extras.push('no-root');
+  return extras.length ? `full (${extras.join(', ')})` : 'full';
+}
+
+function checkShellPolicy(config, command) {
+  if (config.noSudo && NO_SUDO_RE.test(command)) {
+    return 'Command blocked by no-sudo policy.';
+  }
+  if (config.noRoot) {
+    if (NO_ROOT_RE.test(command)) {
+      return 'Command blocked by no-root policy.';
+    }
+    const homeNorm = path.resolve(config.home || os.homedir());
+    if (homeNorm !== '/root' && !homeNorm.startsWith('/root/') && /(?:^|\s)\/root(?:\/|\s|$)/.test(command)) {
+      return 'Command blocked by no-root policy.';
+    }
+  }
+  return '';
 }
 
 function verifyBearer(req, expectedKey) {
@@ -465,7 +571,7 @@ async function runHostInfo(config) {
     node: process.version,
     uptimeSeconds: Math.floor(os.uptime()),
     home: config.home,
-    mode: config.readOnly ? 'read-only' : config.noShell ? 'no-shell' : 'full',
+    mode: currentModeLabel(config),
     disk,
   };
 }
@@ -824,6 +930,10 @@ async function runShellExec(config, command, relCwd = '.', timeoutMs = 30000) {
   if (command.length > 4000) {
     throw new Error('Command exceeds 4000 character limit.');
   }
+  const policyErr = checkShellPolicy(config, command);
+  if (policyErr) {
+    throw new Error(policyErr);
+  }
   const { target: cwd } = resolveConfinedPath(config.home, relCwd);
   const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 30000, 1000), 60000);
 
@@ -1002,27 +1112,625 @@ function appendAuditLog(entry) {
   }
 }
 
-function createServer(config) {
+function summarizeCommandDetail(toolOrPath, args) {
+  if (!args || typeof args !== 'object') return '';
+  if (toolOrPath === 'shell_exec' || toolOrPath === '/api/v1/shell/exec') {
+    return typeof args.command === 'string' ? args.command.replace(/[\r\n]+/g, ' ').slice(0, 240) : '';
+  }
+  if (toolOrPath === 'fs_write' || toolOrPath === 'fs_read' || toolOrPath === 'fs_patch' || toolOrPath === 'fs_delete' || toolOrPath === 'fs_list' || toolOrPath === 'log_tail' ||
+      toolOrPath.startsWith('/api/v1/fs/') || toolOrPath === '/api/v1/logs/tail') {
+    const q = typeof args.query === 'string' ? `query="${args.query}" ` : '';
+    const p = typeof args.path === 'string' ? args.path : '';
+    return (q + p).trim().slice(0, 200);
+  }
+  if (toolOrPath === 'cpanel_uapi' || toolOrPath === '/api/v1/cpanel/uapi') {
+    const m = typeof args.module === 'string' ? args.module : '';
+    const f = typeof args.func === 'string' ? args.func : '';
+    return m || f ? `${m}.${f}` : '';
+  }
+  return '';
+}
+
+function sendHtml(res, status, html) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+  });
+  res.end(html);
+}
+
+function renderWebUiHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>fik Control Panel</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;font-size:14px;line-height:1.5}
+  .wrap{max-width:960px;margin:0 auto;padding:24px 16px}
+  .card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:18px;margin-bottom:16px}
+  .top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}
+  h1{font-size:18px;margin:0;font-weight:600}
+  h2{font-size:14px;margin:0 0 10px;font-weight:600}
+  p.muted{color:#64748b;font-size:12px;margin:4px 0 0}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+  label.row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #f1f5f9;cursor:pointer}
+  label.row:last-child{border-bottom:0}
+  .row-title{font-weight:500;font-size:13px}
+  .row-sub{color:#64748b;font-size:11px;display:block}
+  input[type=password],input[type=text]{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;font-family:inherit;background:#fff;color:#0f172a}
+  input:focus{outline:2px solid #0f172a;outline-offset:1px}
+  button{padding:7px 12px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:12px;font-weight:500;cursor:pointer}
+  button.primary{background:#0f172a;color:#fff;border-color:#0f172a}
+  button.active{background:#0f172a;color:#fff;border-color:#0f172a}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .btns{display:flex;flex-wrap:wrap;gap:6px}
+  .msg{font-size:12px;margin-top:8px;min-height:16px;color:#0f766e}
+  .msg.err{color:#b91c1c}
+  .warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:6px;padding:8px 10px;font-size:12px;margin-bottom:12px}
+  .login-box{max-width:360px;margin:80px auto}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .table-wrap{overflow-x:auto;border:1px solid #e2e8f0;border-radius:6px}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #f1f5f9;vertical-align:top}
+  th{background:#f8fafc;color:#475569;font-weight:600;white-space:nowrap}
+  td.cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-word;max-width:380px}
+  tr.blocked td{background:#fef2f2}
+  .status-err{color:#b91c1c;font-weight:600}
+  .status-ok{color:#047857;font-weight:500}
+  .hidden{display:none}
+  .meta-line{font-size:12px;color:#475569;margin-top:4px;word-break:break-all}
+  .field{margin-bottom:10px}
+  .field label{display:block;font-size:12px;color:#334155;margin-bottom:4px;font-weight:500}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="login-view" class="card login-box">
+    <h1>fik Control Panel</h1>
+    <p class="muted">Enter the 6-digit password printed in your terminal when fik started (or your updated password).</p>
+    <form id="login-form" style="margin-top:14px">
+      <div class="field">
+        <label for="login-pass">Password</label>
+        <input id="login-pass" type="password" autocomplete="current-password" placeholder="6-digit password" required />
+      </div>
+      <button class="primary" type="submit" style="width:100%">Unlock</button>
+      <div id="login-msg" class="msg err"></div>
+    </form>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <div class="top">
+      <div>
+        <h1 id="title">fik</h1>
+        <div class="meta-line mono" id="meta"></div>
+      </div>
+      <div class="btns">
+        <button id="refresh-all" type="button">Refresh</button>
+        <button id="logout-btn" type="button">Sign out</button>
+      </div>
+    </div>
+
+    <div id="pw-warn" class="warn hidden">You are still using the temporary 6-digit startup password. Change it below to a custom password (minimum 6 characters).</div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Agent Permissions</h2>
+        <p class="muted">Applied immediately to incoming MCP and REST API requests.</p>
+        <div style="margin-top:8px">
+          <label class="row"><span><span class="row-title">Read-only</span><span class="row-sub">Block file edits, deletes, cPanel changes, and shell</span></span><input id="perm-readOnly" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No shell</span><span class="row-sub">Disable shell_exec completely</span></span><input id="perm-noShell" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No sudo</span><span class="row-sub">Block sudo, su, doas, pkexec, and visudo</span></span><input id="perm-noSudo" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Block system paths and root-level commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
+        </div>
+        <div id="perm-msg" class="msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>Keepalive / Background</h2>
+        <p class="muted">Choose how to keep the local service active between commands.</p>
+        <div class="btns" style="margin-top:12px" id="ka-buttons">
+          <button type="button" data-ka="off">Off</button>
+          <button type="button" data-ka="ping">Ping (60s)</button>
+          <button type="button" data-ka="tmux">tmux</button>
+          <button type="button" data-ka="screen">screen</button>
+          <button type="button" data-ka="nohup">nohup</button>
+        </div>
+        <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
+        <div id="ka-msg" class="msg"></div>
+
+        <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
+        <h2>Change Password</h2>
+        <form id="pw-form">
+          <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required /></div>
+          <div class="field"><label for="pw-new">New password (min 6 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="6" required /></div>
+          <button class="primary" type="submit">Update password</button>
+          <div id="pw-msg" class="msg"></div>
+        </form>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="top" style="margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">Incoming Requests &amp; Commands</h2>
+          <p class="muted">Shows exact UTC date/time, tool or endpoint, command/path sent by your agent, and status.</p>
+        </div>
+        <div class="btns" style="align-items:center">
+          <input id="log-filter" type="text" placeholder="Filter commands..." style="width:170px;padding:5px 8px;font-size:12px" />
+          <label style="font-size:12px;color:#475569;display:flex;align-items:center;gap:4px"><input id="auto-refresh" type="checkbox" checked />Auto</label>
+          <button id="logs-refresh" type="button">Reload</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date / Time (UTC)</th><th>Action</th><th>Command / Path</th><th>Status</th><th>Time</th><th>IP</th></tr></thead>
+          <tbody id="logs-body"><tr><td colspan="6" style="color:#64748b">No requests yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  let csrf = '';
+  let allLogs = [];
+  let timer = null;
+  const $ = (id) => document.getElementById(id);
+
+  function setMsg(id, text, isErr) {
+    const el = $(id);
+    el.textContent = text || '';
+    el.className = 'msg' + (isErr ? ' err' : '');
+  }
+
+  async function api(path, opts) {
+    const o = Object.assign({ headers: {} }, opts || {});
+    if (o.body && typeof o.body === 'object') {
+      o.headers['Content-Type'] = 'application/json';
+      o.body = JSON.stringify(o.body);
+    }
+    if (csrf && o.method && o.method !== 'GET') {
+      o.headers['X-FIK-CSRF'] = csrf;
+    }
+    const r = await fetch(path, o);
+    const data = await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, data };
+  }
+
+  function showLogin() {
+    $('login-view').classList.remove('hidden');
+    $('app-view').classList.add('hidden');
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function showApp(state) {
+    csrf = state.csrf || csrf;
+    $('login-view').classList.add('hidden');
+    $('app-view').classList.remove('hidden');
+    $('title').textContent = 'fik v' + state.version + ' — ' + state.mode;
+    $('meta').textContent = 'Root: ' + state.home + '  |  MCP: ' + (state.mcpUrl || '/mcp');
+    $('pw-warn').classList.toggle('hidden', !!state.passwordChanged);
+    for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
+      $('perm-' + k).checked = !!state.permissions[k];
+    }
+    const ka = state.keepalive || {};
+    const avail = ka.available || {};
+    for (const btn of $('ka-buttons').querySelectorAll('button')) {
+      const m = btn.getAttribute('data-ka');
+      btn.classList.toggle('active', (ka.mode || 'off') === m);
+      if (m === 'tmux' || m === 'screen' || m === 'nohup') {
+        btn.disabled = !avail[m];
+        btn.title = avail[m] ? 'Available on host' : m + ' not installed on host';
+      }
+    }
+    const parts = ['Active: ' + (ka.mode || 'off')];
+    if (ka.pid) parts.push('Worker PID: ' + ka.pid);
+    if (ka.lastPingAt) parts.push('Last ping: ' + ka.lastPingAt);
+    if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push('Pings: ' + ka.pingCount);
+    $('ka-status').textContent = parts.join('  |  ');
+    if (!timer && $('auto-refresh').checked) {
+      timer = setInterval(() => { loadLogs(); }, 3000);
+    }
+  }
+
+  function renderLogs() {
+    const q = $('log-filter').value.trim().toLowerCase();
+    const rows = q ? allLogs.filter((e) => (e.time + ' ' + e.action + ' ' + e.command + ' ' + e.ip + ' ' + (e.error || '')).toLowerCase().includes(q)) : allLogs;
+    const tb = $('logs-body');
+    tb.textContent = '';
+    if (!rows.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.style.color = '#64748b';
+      td.textContent = 'No matching requests.';
+      tr.appendChild(td);
+      tb.appendChild(tr);
+      return;
+    }
+    for (const e of rows) {
+      const tr = document.createElement('tr');
+      if (e.blocked || e.status >= 400) tr.className = 'blocked';
+      const cells = [
+        e.time || '-',
+        e.action || e.method || '-',
+        (e.command || '-') + (e.error ? ' [' + e.error + ']' : ''),
+        String(e.status || '-'),
+        (e.durationMs !== undefined ? e.durationMs + 'ms' : '-'),
+        e.ip || '-',
+      ];
+      cells.forEach((val, idx) => {
+        const td = document.createElement('td');
+        if (idx === 2) td.className = 'cmd';
+        if (idx === 3) td.className = e.status >= 400 ? 'status-err' : 'status-ok';
+        if (idx === 0) td.className = 'mono';
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    }
+  }
+
+  async function loadState() {
+    const r = await api('/ui/api/state');
+    if (r.status === 401) { showLogin(); return false; }
+    if (r.ok && r.data.ok) { showApp(r.data); return true; }
+    return false;
+  }
+
+  async function loadLogs() {
+    const r = await api('/ui/api/logs?limit=150');
+    if (r.status === 401) { showLogin(); return; }
+    if (r.ok && Array.isArray(r.data.entries)) {
+      allLogs = r.data.entries;
+      renderLogs();
+    }
+  }
+
+  $('login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    setMsg('login-msg', '', true);
+    const r = await api('/ui/api/login', { method: 'POST', body: { password: $('login-pass').value } });
+    if (!r.ok) { setMsg('login-msg', r.data.error || 'Invalid password.', true); return; }
+    $('login-pass').value = '';
+    csrf = r.data.csrf || '';
+    await loadState();
+    await loadLogs();
+  });
+
+  $('logout-btn').addEventListener('click', async () => {
+    await api('/ui/api/logout', { method: 'POST' });
+    csrf = '';
+    showLogin();
+  });
+
+  $('refresh-all').addEventListener('click', async () => { await loadState(); await loadLogs(); });
+  $('logs-refresh').addEventListener('click', loadLogs);
+  $('log-filter').addEventListener('input', renderLogs);
+  $('auto-refresh').addEventListener('change', (ev) => {
+    if (ev.target.checked && !timer) timer = setInterval(loadLogs, 3000);
+    if (!ev.target.checked && timer) { clearInterval(timer); timer = null; }
+  });
+
+  for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
+    $('perm-' + k).addEventListener('change', async () => {
+      const body = {
+        readOnly: $('perm-readOnly').checked,
+        noShell: $('perm-noShell').checked,
+        noSudo: $('perm-noSudo').checked,
+        noRoot: $('perm-noRoot').checked,
+      };
+      const r = await api('/ui/api/permissions', { method: 'POST', body });
+      if (!r.ok) { setMsg('perm-msg', r.data.error || 'Failed to save.', true); await loadState(); return; }
+      setMsg('perm-msg', 'Permissions updated.', false);
+      showApp(r.data);
+    });
+  }
+
+  for (const btn of $('ka-buttons').querySelectorAll('button')) {
+    btn.addEventListener('click', async () => {
+      const mode = btn.getAttribute('data-ka');
+      const r = await api('/ui/api/keepalive', { method: 'POST', body: { mode } });
+      if (!r.ok) { setMsg('ka-msg', r.data.error || 'Failed to update keepalive.', true); return; }
+      setMsg('ka-msg', 'Keepalive set to ' + mode + '.', false);
+      showApp(r.data);
+    });
+  }
+
+  $('pw-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const cur = $('pw-cur').value;
+    const nw = $('pw-new').value;
+    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
+    const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
+    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
+    $('pw-cur').value = '';
+    $('pw-new').value = '';
+    csrf = r.data.csrf || csrf;
+    setMsg('pw-msg', 'Password updated.', false);
+    await loadState();
+  });
+
+  loadState().then((ok) => { if (ok) loadLogs(); });
+})();
+</script>
+</body>
+</html>`;
+}
+
+async function detectKeepaliveTools() {
+  return {
+    tmux: await hasCommand('tmux'),
+    screen: await hasCommand('screen'),
+    nohup: await hasCommand('nohup'),
+  };
+}
+
+function stopKeepaliveWorker(runtime) {
+  if (runtime.kaTimer) {
+    clearInterval(runtime.kaTimer);
+    runtime.kaTimer = null;
+  }
+  if (runtime.kaPid) {
+    killPid(runtime.kaPid);
+    runtime.kaPid = null;
+  }
+  try { spawn('tmux', ['kill-session', '-t', KA_SESSION_NAME], { stdio: 'ignore' }).on('error', () => {}); } catch {}
+  try { spawn('screen', ['-S', KA_SESSION_NAME, '-X', 'quit'], { stdio: 'ignore' }).on('error', () => {}); } catch {}
+}
+
+async function applyKeepaliveMode(runtime, port, mode) {
+  const valid = ['off', 'ping', 'tmux', 'screen', 'nohup'];
+  if (!valid.includes(mode)) throw new Error('Invalid keepalive mode. Use off, ping, tmux, screen, or nohup.');
+  stopKeepaliveWorker(runtime);
+  runtime.kaMode = 'off';
+
+  if (mode === 'off') {
+    const st = readState();
+    if (st) { st.keepalivePid = null; st.keepaliveMode = 'off'; writeState(st); }
+    return;
+  }
+  if (mode === 'ping') {
+    const doPing = async () => {
+      try {
+        await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(5000) });
+        runtime.kaLastPingAt = new Date().toISOString();
+        runtime.kaPingCount += 1;
+      } catch {}
+    };
+    await doPing();
+    runtime.kaTimer = setInterval(doPing, 60000);
+    runtime.kaTimer.unref();
+    runtime.kaMode = 'ping';
+    const st = readState();
+    if (st) { st.keepalivePid = null; st.keepaliveMode = 'ping'; writeState(st); }
+    return;
+  }
+
+  const avail = await detectKeepaliveTools();
+  if (!avail[mode]) {
+    throw new Error(`${mode} is not installed on this host.`);
+  }
+  const pingCmd = `while true; do curl -fsS --max-time 5 http://127.0.0.1:${port}/health >/dev/null 2>&1 || true; sleep 60; done`;
+  if (mode === 'tmux') {
+    const p = spawn('tmux', ['new-session', '-d', '-s', KA_SESSION_NAME, '--', 'sh', '-c', pingCmd], { stdio: 'ignore', detached: true });
+    p.unref();
+  } else if (mode === 'screen') {
+    const p = spawn('screen', ['-dmS', KA_SESSION_NAME, 'sh', '-c', pingCmd], { stdio: 'ignore', detached: true });
+    p.unref();
+  } else {
+    const p = spawn('nohup', ['sh', '-c', pingCmd], { stdio: 'ignore', detached: true });
+    p.unref();
+    runtime.kaPid = p.pid || null;
+  }
+  runtime.kaMode = mode;
+  runtime.kaLastPingAt = new Date().toISOString();
+  runtime.kaPingCount += 1;
+  const st = readState();
+  if (st) { st.keepalivePid = runtime.kaPid; st.keepaliveMode = mode; writeState(st); }
+}
+
+async function buildUiStatePayload(config, runtime, csrf) {
+  const st = readState();
+  const avail = await detectKeepaliveTools();
+  return {
+    ok: true,
+    version: VERSION,
+    mode: currentModeLabel(config),
+    permissions: {
+      readOnly: Boolean(config.readOnly),
+      noShell: Boolean(config.noShell),
+      noSudo: Boolean(config.noSudo),
+      noRoot: Boolean(config.noRoot),
+    },
+    passwordChanged: Boolean(runtime.passwordChanged),
+    keepalive: {
+      mode: runtime.kaMode,
+      pid: runtime.kaPid,
+      lastPingAt: runtime.kaLastPingAt,
+      pingCount: runtime.kaPingCount,
+      available: avail,
+    },
+    home: config.home,
+    mcpUrl: st && st.mcpUrl ? st.mcpUrl : '',
+    apiUrl: st && st.apiUrl ? st.apiUrl : '',
+    startedAt: st && st.startedAt ? st.startedAt : '',
+    csrf: csrf || '',
+  };
+}
+
+function recordActivity(runtime, entry) {
+  runtime.activity.unshift(entry);
+  if (runtime.activity.length > MAX_ACTIVITY_LOGS) {
+    runtime.activity.length = MAX_ACTIVITY_LOGS;
+  }
+}
+
+function createServer(config, runtime) {
+  const rt = runtime || {
+    uiSalt: crypto.randomBytes(16).toString('hex'),
+    uiPassHash: '',
+    passwordChanged: false,
+    uiSessions: new Map(),
+    globalLoginFails: [],
+    ipLoginFails: new Map(),
+    activity: [],
+    kaMode: 'off',
+    kaTimer: null,
+    kaPid: null,
+    kaLastPingAt: null,
+    kaPingCount: 0,
+    port: 0,
+  };
+  if (!rt.uiPassHash && config.uiPassword) {
+    rt.uiPassHash = hashUiPassword(rt.uiSalt, config.uiPassword);
+  }
+
   return http.createServer(async (req, res) => {
     const startedAt = Date.now();
     const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = parsedUrl.pathname;
+    const ip = getClientIp(req);
     let detail = '-';
+    let cmdSummary = '';
+    let blockedErr = '';
 
     res.once('finish', () => {
-      if (pathname === '/health' && req.method === 'GET') return;
+      if ((pathname === '/health' && req.method === 'GET') || pathname === '/' || pathname === '/ui' || pathname.startsWith('/ui/api/')) return;
+      const nowIso = new Date().toISOString();
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const logDetail = cmdSummary ? `${detail} ${cmdSummary}` : detail;
       appendAuditLog({
         status: res.statusCode,
-        durationMs: Math.max(0, Date.now() - startedAt),
+        durationMs,
         method: req.method || 'GET',
         pathname,
-        detail,
-        ip: getClientIp(req),
+        detail: logDetail,
+        ip,
+      });
+      recordActivity(rt, {
+        time: nowIso,
+        status: res.statusCode,
+        durationMs,
+        method: req.method || 'GET',
+        path: pathname,
+        action: detail !== '-' ? detail : `${req.method || 'GET'} ${pathname}`,
+        command: cmdSummary || pathname,
+        blocked: Boolean(blockedErr),
+        error: blockedErr || '',
+        ip,
       });
     });
 
     if (pathname === '/health' && req.method === 'GET') {
       return sendJson(res, 200, { ok: true, service: 'fik' });
+    }
+
+    if ((pathname === '/' || pathname === '/ui') && req.method === 'GET') {
+      return sendHtml(res, 200, renderWebUiHtml());
+    }
+
+    if (pathname.startsWith('/ui/api/')) {
+      try {
+        if (pathname === '/ui/api/login' && req.method === 'POST') {
+          const retryAfter = checkLoginRateLimit(rt, ip);
+          if (retryAfter > 0) {
+            res.setHeader('Retry-After', String(retryAfter));
+            return sendJson(res, 429, { error: 'Too many failed attempts. Try again in 60 seconds.' });
+          }
+          const body = await readJsonBody(req);
+          if (!rt.uiPassHash || !verifyUiPassword(rt, body.password)) {
+            recordLoginFailure(rt, ip);
+            return sendJson(res, 401, { error: 'Invalid password.' });
+          }
+          rt.ipLoginFails.delete(ip);
+          const token = crypto.randomBytes(32).toString('hex');
+          const csrf = crypto.randomBytes(24).toString('hex');
+          rt.uiSessions.set(token, { csrf, expiresAt: Date.now() + UI_SESSION_TTL_MS });
+          const cookie = `fik_ui=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${isHttpsRequest(req) ? '; Secure' : ''}`;
+          res.setHeader('Set-Cookie', cookie);
+          return sendJson(res, 200, { ok: true, csrf, passwordChanged: Boolean(rt.passwordChanged) });
+        }
+
+        const sess = getUiSession(req, rt);
+        if (!sess) {
+          return sendJson(res, 401, { error: 'Authentication required.' });
+        }
+
+        if (req.method === 'POST') {
+          const hdrCsrf = String(req.headers['x-fik-csrf'] || '');
+          if (!hdrCsrf || hdrCsrf !== sess.csrf) {
+            return sendJson(res, 403, { error: 'Invalid CSRF token.' });
+          }
+        }
+
+        if (pathname === '/ui/api/logout' && req.method === 'POST') {
+          rt.uiSessions.delete(sess.token);
+          res.setHeader('Set-Cookie', `fik_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${isHttpsRequest(req) ? '; Secure' : ''}`);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (pathname === '/ui/api/state' && req.method === 'GET') {
+          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf));
+        }
+        if (pathname === '/ui/api/logs' && req.method === 'GET') {
+          const rawLimit = Number(parsedUrl.searchParams.get('limit') || 100);
+          const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 100, 1), MAX_ACTIVITY_LOGS);
+          return sendJson(res, 200, { ok: true, entries: rt.activity.slice(0, limit) });
+        }
+        if (pathname === '/ui/api/permissions' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          if (typeof body.readOnly === 'boolean') config.readOnly = body.readOnly;
+          if (typeof body.noShell === 'boolean') config.noShell = body.noShell;
+          if (typeof body.noSudo === 'boolean') config.noSudo = body.noSudo;
+          if (typeof body.noRoot === 'boolean') config.noRoot = body.noRoot;
+          const st = readState();
+          if (st) {
+            st.mode = currentModeLabel(config);
+            st.permissions = {
+              readOnly: Boolean(config.readOnly),
+              noShell: Boolean(config.noShell),
+              noSudo: Boolean(config.noSudo),
+              noRoot: Boolean(config.noRoot),
+            };
+            writeState(st);
+          }
+          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf));
+        }
+        if (pathname === '/ui/api/password' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          if (!verifyUiPassword(rt, body.currentPassword)) {
+            return sendJson(res, 401, { error: 'Current password is incorrect.' });
+          }
+          const nextPw = typeof body.newPassword === 'string' ? body.newPassword : '';
+          if (nextPw.length < 6 || nextPw.length > 128) {
+            return sendJson(res, 400, { error: 'New password must be 6-128 characters.' });
+          }
+          rt.uiSalt = crypto.randomBytes(16).toString('hex');
+          rt.uiPassHash = hashUiPassword(rt.uiSalt, nextPw);
+          rt.passwordChanged = true;
+          const newCsrf = crypto.randomBytes(24).toString('hex');
+          rt.uiSessions.clear();
+          rt.uiSessions.set(sess.token, { csrf: newCsrf, expiresAt: Date.now() + UI_SESSION_TTL_MS });
+          const st = readState();
+          if (st) { st.uiPasswordChanged = true; writeState(st); }
+          return sendJson(res, 200, { ok: true, csrf: newCsrf });
+        }
+        if (pathname === '/ui/api/keepalive' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          await applyKeepaliveMode(rt, rt.port || 0, String(body.mode || 'off'));
+          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf));
+        }
+        return sendJson(res, 404, { error: 'Not found.' });
+      } catch (err) {
+        return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
     }
 
     if (!verifyBearer(req, config.apiKey)) {
@@ -1047,6 +1755,7 @@ function createServer(config) {
           if (body && typeof body.method === 'string') {
             if (body.method === 'tools/call' && body.params && typeof body.params.name === 'string') {
               detail = `tools/call:${body.params.name}`;
+              cmdSummary = summarizeCommandDetail(body.params.name, body.params.arguments);
             } else {
               detail = body.method;
             }
@@ -1057,6 +1766,9 @@ function createServer(config) {
             res.end();
             return;
           }
+          if (reply && reply.result && reply.result.isError && Array.isArray(reply.result.content) && reply.result.content[0]) {
+            blockedErr = String(reply.result.content[0].text || '').slice(0, 140);
+          }
           return sendJson(res, 200, reply);
         }
         return sendJson(res, 405, { error: 'Use POST for MCP JSON-RPC requests.' });
@@ -1066,6 +1778,7 @@ function createServer(config) {
         return sendJson(res, 200, await runHostInfo(config));
       }
       if (pathname === '/api/v1/logs/tail' && req.method === 'GET') {
+        cmdSummary = summarizeCommandDetail(pathname, { path: parsedUrl.searchParams.get('path') || 'tunnel' });
         return sendJson(res, 200, runLogTail(config, parsedUrl.searchParams.get('path') || 'tunnel', parsedUrl.searchParams.get('lines')));
       }
       if (pathname === '/api/v1/proc/list' && req.method === 'GET') {
@@ -1075,11 +1788,13 @@ function createServer(config) {
         return sendJson(res, 200, await runCronList());
       }
       if (pathname === '/api/v1/fs/list' && req.method === 'GET') {
+        cmdSummary = summarizeCommandDetail(pathname, { path: parsedUrl.searchParams.get('path') || '.' });
         return sendJson(res, 200, runFsList(config, parsedUrl.searchParams.get('path') || '.'));
       }
       if (pathname === '/api/v1/fs/search' && req.method === 'GET') {
         const contentParam = parsedUrl.searchParams.get('content');
         const searchContent = contentParam === 'true' || contentParam === '1';
+        cmdSummary = summarizeCommandDetail(pathname, { query: parsedUrl.searchParams.get('query') || '', path: parsedUrl.searchParams.get('path') || '.' });
         return sendJson(
           res,
           200,
@@ -1093,32 +1808,39 @@ function createServer(config) {
         );
       }
       if (pathname === '/api/v1/fs/read' && req.method === 'GET') {
+        cmdSummary = summarizeCommandDetail(pathname, { path: parsedUrl.searchParams.get('path') || '' });
         return sendJson(res, 200, runFsRead(config, parsedUrl.searchParams.get('path') || ''));
       }
       if (pathname === '/api/v1/fs/write' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        cmdSummary = summarizeCommandDetail(pathname, body);
         return sendJson(res, 200, runFsWrite(config, body.path, body.content));
       }
       if (pathname === '/api/v1/fs/patch' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        cmdSummary = summarizeCommandDetail(pathname, body);
         return sendJson(res, 200, runFsPatch(config, body.path, body.search, body.replace, body.replaceAll));
       }
       if (pathname === '/api/v1/fs/delete' && req.method === 'DELETE') {
         const body = await readJsonBody(req);
+        cmdSummary = summarizeCommandDetail(pathname, { path: body.path || parsedUrl.searchParams.get('path') });
         return sendJson(res, 200, runFsDelete(config, body.path || parsedUrl.searchParams.get('path'), body.recursive));
       }
       if (pathname === '/api/v1/cpanel/uapi' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        cmdSummary = summarizeCommandDetail(pathname, body);
         return sendJson(res, 200, await runCpanelUapi(config, body.module, body.func, body.args));
       }
       if (pathname === '/api/v1/shell/exec' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        cmdSummary = summarizeCommandDetail(pathname, body);
         return sendJson(res, 200, await runShellExec(config, body.command, body.cwd, body.timeoutMs));
       }
 
       return sendJson(res, 404, { error: 'Not found.' });
     } catch (err) {
-      return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      blockedErr = err instanceof Error ? err.message : String(err);
+      return sendJson(res, 400, { error: blockedErr });
     }
   });
 }
@@ -1443,6 +2165,8 @@ async function launchBackground(flags) {
   const childArgs = [process.execPath, scriptPath, 'start', '--bg-child', '--port', String(flags.port), '--home', flags.home];
   if (flags.readOnly) childArgs.push('--read-only');
   if (flags.noShell) childArgs.push('--no-shell');
+  if (flags.noSudo) childArgs.push('--no-sudo');
+  if (flags.noRoot) childArgs.push('--no-root');
   if (flags.noTunnel) childArgs.push('--no-tunnel');
 
   try { fs.writeFileSync(BG_LOG_FILE, '', { mode: 0o600 }); } catch {}
@@ -1492,7 +2216,13 @@ async function launchBackground(flags) {
       st.backgroundMode = method;
       st.sessionName = method === 'nohup' ? null : BG_SESSION_NAME;
       writeState(st);
-      printBanner(st);
+      const bgNow = readBgStatus();
+      const displayState = bgNow && bgNow.uiPassword ? { ...st, uiPassword: bgNow.uiPassword } : st;
+      if (bgNow && bgNow.uiPassword) {
+        delete bgNow.uiPassword;
+        writeBgStatus(bgNow);
+      }
+      printBanner(displayState);
       return;
     }
 
@@ -1527,6 +2257,10 @@ function printBanner(state) {
   console.log(border);
   console.log('fik is live. Paste this into your AI agent to install the MCP:');
   console.log(border);
+  console.log(`Web UI:   ${state.uiUrl || state.tunnelUrl + '/'}`);
+  if (state.uiPassword) {
+    console.log(`Password: ${state.uiPassword}  (change it in the Web UI, min 6 chars)`);
+  }
   console.log(`MCP URL:  ${state.mcpUrl}`);
   console.log(`API URL:  ${state.apiUrl}`);
   console.log(`API Key:  ${state.apiKey}`);
@@ -1552,19 +2286,42 @@ async function runServeDaemon(flags) {
   if (!apiKey) {
     throw new Error('Missing API key (expected FIK_API_KEY env or --key flag).');
   }
+  const uiPassword = process.env.FIK_UI_PASSWORD || generateUiPassword();
   const config = {
     apiKey,
+    uiPassword,
     readOnly: flags.readOnly,
     noShell: flags.noShell,
+    noSudo: flags.noSudo,
+    noRoot: flags.noRoot,
     home: flags.home,
   };
-  const server = createServer(config);
+  const rt = {
+    uiSalt: crypto.randomBytes(16).toString('hex'),
+    uiPassHash: '',
+    passwordChanged: false,
+    uiSessions: new Map(),
+    globalLoginFails: [],
+    ipLoginFails: new Map(),
+    activity: [],
+    kaMode: 'off',
+    kaTimer: null,
+    kaPid: null,
+    kaLastPingAt: null,
+    kaPingCount: 0,
+    port: 0,
+  };
+  rt.uiPassHash = hashUiPassword(rt.uiSalt, uiPassword);
+  const server = createServer(config, rt);
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(flags.port, '127.0.0.1', resolve);
   });
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : flags.port;
+  rt.port = actualPort;
+  process.once('SIGTERM', () => { stopKeepaliveWorker(rt); process.exit(0); });
+  process.once('SIGINT', () => { stopKeepaliveWorker(rt); process.exit(0); });
   process.stdout.write(JSON.stringify({ ready: true, port: actualPort, pid: process.pid, keyHash: sha256Hex(apiKey) }) + '\n');
 }
 
@@ -1585,19 +2342,22 @@ async function runStart(flags) {
   }
 
   const apiKey = generateApiKey();
+  const uiPassword = generateUiPassword();
   const expectedKeyHash = sha256Hex(apiKey);
-  const mode = flags.readOnly ? 'read-only' : flags.noShell ? 'no-shell' : 'full';
+  const mode = currentModeLabel(flags);
   const scriptPath = fileURLToPath(import.meta.url);
   const childArgs = [scriptPath, 'serve', '--port', String(flags.port), '--home', flags.home];
   if (flags.readOnly) childArgs.push('--read-only');
   if (flags.noShell) childArgs.push('--no-shell');
+  if (flags.noSudo) childArgs.push('--no-sudo');
+  if (flags.noRoot) childArgs.push('--no-root');
 
   const serverLogFd = fs.openSync(SERVER_LOG_FILE, 'w', 0o600);
   const errLogFd = fs.openSync(LOG_FILE, 'a', 0o600);
   const serverChild = spawn(process.execPath, childArgs, {
     detached: true,
     stdio: ['ignore', serverLogFd, errLogFd],
-    env: { ...process.env, FIK_API_KEY: apiKey },
+    env: { ...process.env, FIK_API_KEY: apiKey, FIK_UI_PASSWORD: uiPassword },
   });
   try {
     fs.closeSync(serverLogFd);
@@ -1686,14 +2446,25 @@ async function runStart(flags) {
     mode,
     publicHealth,
     tunnelUrl,
+    uiUrl: `${tunnelUrl}/`,
+    uiPassword,
+    uiPasswordChanged: false,
     mcpUrl: `${tunnelUrl}/mcp`,
     apiUrl: `${tunnelUrl}/api/v1`,
     apiKey,
+    permissions: {
+      readOnly: Boolean(flags.readOnly),
+      noShell: Boolean(flags.noShell),
+      noSudo: Boolean(flags.noSudo),
+      noRoot: Boolean(flags.noRoot),
+    },
     startedAt: new Date().toISOString(),
   };
-  writeState(state);
+  const persistedState = { ...state };
+  delete persistedState.uiPassword;
+  writeState(persistedState);
   if (flags.bgChild) {
-    writeBgStatus({ status: 'running', pid: process.pid, method: state.backgroundMode });
+    writeBgStatus({ status: 'running', pid: process.pid, method: state.backgroundMode, uiPassword });
     await runKeepaliveLoop(serverInfo.port, true);
     return;
   }
@@ -1845,7 +2616,7 @@ async function runUpdate() {
     'tmp=$(mktemp) || exit 1',
     'trap \'rm -f "$tmp"\' EXIT',
     'if command -v curl >/dev/null 2>&1; then',
-    '  curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"',
+    '  curl -4 -fsSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fsSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"',
     'elif command -v wget >/dev/null 2>&1; then',
     '  wget -qO "$tmp" "$1"',
     'else',
@@ -1898,6 +2669,8 @@ Options:
                           with --background.)
   --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
                           blocks arbitrary shell commands (shell_exec).
+  --no-sudo               Blocks sudo, su, doas, pkexec, and visudo in shell_exec.
+  --no-root               Blocks system paths and root-level commands in shell_exec.
   --read-only             Inspect-only mode. Allows host info, logs, processes,
                           cron list, and file list/search/read. Blocks edits,
                           deletes, cPanel changes, and shell commands.
@@ -2008,6 +2781,7 @@ async function main() {
     }
     const tunnelLive = state.tunnelPid ? isProcessAlive(state.tunnelPid) : false;
     console.log(`[fik] Running (mode: ${state.mode}, root: ${state.home})`);
+    console.log(`      Web UI:  ${state.uiUrl || state.tunnelUrl + '/'}`);
     console.log(`      MCP URL: ${state.mcpUrl}`);
     console.log(`      API URL: ${state.apiUrl}`);
     console.log(`      Tunnel:  ${tunnelLive ? 'active' : state.tunnelPid ? 'down (run "start fik" to renew)' : 'local-only'}`);

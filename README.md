@@ -33,7 +33,7 @@ curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubu
 To publish static Go binaries automatically via GitHub Actions (`.github/workflows/release.yml`), push a version tag:
 
 ```bash
-git tag v1.1.0 && git push --tags
+git tag v1.4.0 && git push --tags
 ```
 
 Manual install (swap `fik.mjs` for `fik.py` or `fik.rb` as needed):
@@ -72,9 +72,17 @@ Start the API, MCP server, and temporary Cloudflare Tunnel:
 start fik
 ```
 
-Copy the printed block (MCP URL, REST API URL, Bearer API key, and JSON config) and paste it into your AI agent (Claude Code / Claude Desktop, Cursor, OpenBot, Windsurf, or any Streamable HTTP MCP client).
+Copy the printed block (Web UI link, temporary 6-digit password, MCP URL, REST API URL, Bearer API key, and JSON config). Open the Web UI URL (`/` or `/ui`) on the same tunnel link, sign in with the 6-digit password, and change it to your own password (minimum 6 characters).
 
-If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the previous session, rotates the API key, and creates a new tunnel URL. Before printing the banner, `fik` self-checks the public `/health` endpoint and warns clearly if outbound HTTPS from the host is blocked or slow.
+From the Web UI you can:
+- Change the Web UI password (stored as a salted SHA-256 hash in memory, never written in plaintext to `~/.fik/state.json`)
+- Toggle agent permissions live (`readOnly`, `noShell`, `noSudo`, `noRoot`)
+- Manage keepalive mode (`off`, `ping`, `tmux`, `screen`, or `nohup`)
+- Inspect incoming requests and commands with exact UTC timestamps, status, duration, IP, and blocked reasons
+
+Paste the MCP URL, API key, or JSON config into your AI agent (Claude Code / Claude Desktop, Cursor, OpenBot, Windsurf, or any Streamable HTTP MCP client).
+
+If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the previous session, rotates the API key and 6-digit Web UI password, and creates a new tunnel URL. Before printing the banner, `fik` self-checks the public `/health` endpoint and warns clearly if outbound HTTPS from the host is blocked or slow.
 
 ### Commands
 
@@ -99,6 +107,8 @@ If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the 
 | `--background`, `--bg` | Recommended when away from screen. Detaches via `tmux`, `screen`, or `nohup` so `fik` keeps running even if your terminal closes or times out (logs in `~/.fik/bg.log`; mutually exclusive with `--keepalive`) |
 | `--keepalive` | Keeps your current terminal open with a silent no-log ping every 60s to prevent idle logout (`Ctrl+C` returns to shell while `fik` stays running; mutually exclusive with `--background`) |
 | `--no-shell` | Allows file edits, search, logs, and `cpanel_uapi`, while blocking arbitrary shell commands (`shell_exec`) |
+| `--no-sudo` | Blocks `sudo`, `su`, `doas`, `pkexec`, and `visudo` in `shell_exec` |
+| `--no-root` | Blocks system paths and root-level commands in `shell_exec` |
 | `--read-only` | Inspect-only mode (`host_info`, `log_tail`, `proc_list`, `cron_list`, `fs_list`, `fs_search`, `fs_read`). Blocks edits, deletes, cPanel changes, and shell commands |
 | `--port <number>` | Bind the local server to a fixed port on `127.0.0.1` (defaults to an auto-assigned free port) |
 | `--home <dir>` | Confine file tools to `<dir>` (defaults to `$HOME`) |

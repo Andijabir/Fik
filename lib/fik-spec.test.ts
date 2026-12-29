@@ -154,9 +154,12 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
     ['fik.rb', rbCli],
     ['cmd/fik/main.go', goCli],
   ] as const) {
-    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background', 'FIK_API_KEY', 'keyHash', 'Local /mcp auth', 'Public /mcp auth', 'audit.log', 'fik logs', 'fik update', 'server/discover', '2026-07-28', 'MCP-Protocol-Version', '1.1.0']) {
+    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background', 'FIK_API_KEY', 'keyHash', 'Local /mcp auth', 'Public /mcp auth', 'audit.log', 'fik logs', 'fik update', 'server/discover', '2026-07-28', 'MCP-Protocol-Version', '1.4.0', '/ui/api/login', 'X-FIK-CSRF', 'fik-keepalive', '--no-sudo', '--no-root']) {
       assert.ok(src.includes(token), `${label} missing ${token}`);
     }
+    assert.ok(src.includes('noSudo') || src.includes('no_sudo') || src.includes('NoSudo'), `${label} missing noSudo policy`);
+    assert.ok(src.includes('noRoot') || src.includes('no_root') || src.includes('NoRoot'), `${label} missing noRoot policy`);
+    assert.ok(!src.includes('__FIK_UI_HTML__'), `${label} still has __FIK_UI_HTML__ placeholder`);
   }
 
   assert.ok(cli.includes('mkdtempSync') && cli.includes("'-tvzf'"));

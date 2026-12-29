@@ -1,4 +1,4 @@
-// fik v1.0.0 - Zero-dependency standalone Go CLI exposing any web host as an
+// fik v1.4.0 - Zero-dependency standalone Go CLI exposing any web host as an
 // authenticated MCP server and REST API over a temporary Cloudflare Quick Tunnel.
 // Build: go build -o fik ./cmd/fik
 package main
@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -27,18 +28,25 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	version        = "1.1.0"
-	repoURL        = "https://github.com/Andijabir/Fik"
-	bgSessionName  = "fik-session"
-	maxBodyBytes   = 1024 * 1024
-	maxReadBytes   = 512 * 1024
-	maxShellOutput = 128 * 1024
-	maxSearchFiles = 2000
+	version               = "1.4.0"
+	repoURL               = "https://github.com/Andijabir/Fik"
+	bgSessionName         = "fik-session"
+	kaSessionName         = "fik-keepalive"
+	maxBodyBytes          = 1024 * 1024
+	maxReadBytes          = 512 * 1024
+	maxShellOutput        = 128 * 1024
+	maxSearchFiles        = 2000
+	maxActivityLogs       = 200
+	uiSessionTTL          = 24 * time.Hour
+	uiLoginWindow         = 60 * time.Second
+	uiLoginMaxIPFails     = 5
+	uiLoginMaxGlobalFails = 10
 )
 
 var (
@@ -46,6 +54,9 @@ var (
 	uapiKeyRe         = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	tunnelURLRe       = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
 	procLineRe        = regexp.MustCompile(`^(\d+)\s+(\S+)\s+(\S+)\s+(.*)$`)
+	noSudoRe          = regexp.MustCompile(`(?i)(?:^|[;&|(\n\x60]\s*)(?:sudo|su|doas|pkexec|visudo)(?:$|\s|[;&|)])`)
+	noRootRe          = regexp.MustCompile(`(?i)(?:^|[;&|(\n\x60]\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?:$|\s|[;&|)])|(?:\s|^)(?:/etc|/boot|/sbin|/proc|/sys|/dev/(?:sd|nvme|vd|hd))(?:/|\s|$)|rm\s+[^\n]*\s+/(?:\s|$|\*)`)
+	noRootPathRe      = regexp.MustCompile(`(?:^|\s)/root(?:/|\s|$)`)
 	skipSearchDirs    = map[string]bool{"node_modules": true, ".git": true, ".hg": true, ".svn": true}
 	fikDirPath        string
 	binDirPath        string
@@ -62,12 +73,23 @@ type config struct {
 	APIKey   string
 	ReadOnly bool
 	NoShell  bool
+	NoSudo   bool
+	NoRoot   bool
 	Home     string
+}
+
+type permissionsState struct {
+	ReadOnly bool `json:"readOnly"`
+	NoShell  bool `json:"noShell"`
+	NoSudo   bool `json:"noSudo"`
+	NoRoot   bool `json:"noRoot"`
 }
 
 type flags struct {
 	ReadOnly   bool
 	NoShell    bool
+	NoSudo     bool
+	NoRoot     bool
 	NoTunnel   bool
 	Keepalive  bool
 	Background bool
@@ -81,22 +103,64 @@ type flags struct {
 }
 
 type stateFile struct {
-	Version        string `json:"version"`
-	Runtime        string `json:"runtime"`
-	ServerPID      int    `json:"serverPid"`
-	TunnelPID      int    `json:"tunnelPid"`
-	WorkerPID      int    `json:"workerPid,omitempty"`
-	BackgroundMode string `json:"backgroundMode,omitempty"`
-	SessionName    string `json:"sessionName,omitempty"`
-	PublicHealth   string `json:"publicHealth,omitempty"`
-	Port           int    `json:"port"`
-	Home           string `json:"home"`
-	Mode           string `json:"mode"`
-	TunnelURL      string `json:"tunnelUrl"`
-	MCPURL         string `json:"mcpUrl"`
-	APIURL         string `json:"apiUrl"`
-	APIKey         string `json:"apiKey"`
-	StartedAt      string `json:"startedAt"`
+	Version           string            `json:"version"`
+	Runtime           string            `json:"runtime"`
+	ServerPID         int               `json:"serverPid"`
+	TunnelPID         int               `json:"tunnelPid"`
+	WorkerPID         int               `json:"workerPid,omitempty"`
+	KeepalivePID      int               `json:"keepalivePid,omitempty"`
+	KeepaliveMode     string            `json:"keepaliveMode,omitempty"`
+	BackgroundMode    string            `json:"backgroundMode,omitempty"`
+	SessionName       string            `json:"sessionName,omitempty"`
+	PublicHealth      string            `json:"publicHealth,omitempty"`
+	Port              int               `json:"port"`
+	Home              string            `json:"home"`
+	Mode              string            `json:"mode"`
+	TunnelURL         string            `json:"tunnelUrl"`
+	UIURL             string            `json:"uiUrl,omitempty"`
+	UIPassword        string            `json:"uiPassword,omitempty"`
+	UIPasswordChanged bool              `json:"uiPasswordChanged,omitempty"`
+	Permissions       *permissionsState `json:"permissions,omitempty"`
+	MCPURL            string            `json:"mcpUrl"`
+	APIURL            string            `json:"apiUrl"`
+	APIKey            string            `json:"apiKey"`
+	StartedAt         string            `json:"startedAt"`
+}
+
+type uiSession struct {
+	CSRF      string
+	ExpiresAt time.Time
+}
+
+type activityEntry struct {
+	Time       string `json:"time"`
+	Status     int    `json:"status"`
+	DurationMs int64  `json:"durationMs"`
+	Method     string `json:"method"`
+	Path       string `json:"path"`
+	Action     string `json:"action"`
+	Command    string `json:"command"`
+	Blocked    bool   `json:"blocked"`
+	Error      string `json:"error"`
+	IP         string `json:"ip"`
+}
+
+type runtimeState struct {
+	mu               sync.Mutex
+	cfg              config
+	uiSalt           string
+	uiPassHash       string
+	passwordChanged  bool
+	uiSessions       map[string]uiSession
+	globalLoginFails []time.Time
+	ipLoginFails     map[string][]time.Time
+	activity         []activityEntry
+	kaMode           string
+	kaStop           chan struct{}
+	kaPID            int
+	kaLastPingAt     string
+	kaPingCount      int
+	port             int
 }
 
 func initPaths() {
@@ -194,9 +258,12 @@ func stopExistingSession() bool {
 	}
 	had := processAlive(st.TunnelPID) || processAlive(st.ServerPID) || processAlive(st.WorkerPID)
 	killPID(st.WorkerPID)
+	killPID(st.KeepalivePID)
 	killPID(st.TunnelPID)
 	killPID(st.ServerPID)
 	stopBackgroundSession(st)
+	_ = exec.Command("tmux", "kill-session", "-t", kaSessionName).Start()
+	_ = exec.Command("screen", "-S", kaSessionName, "-X", "quit").Start()
 	_ = os.Remove(stateFilePath)
 	_ = os.Remove(bgStatusFilePath)
 	return had
@@ -215,6 +282,154 @@ func randomAPIKey() string {
 	return "fik_" + hex.EncodeToString(buf)
 }
 
+func randomHex(numBytes int) string {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(buf)
+}
+
+func generateUIPassword() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%06d", n.Int64())
+}
+
+func hashUIPassword(salt, password string) string {
+	return sha256Hex(salt + ":" + password)
+}
+
+func secureEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
+func (rt *runtimeState) verifyUIPasswordLocked(candidate string) bool {
+	if candidate == "" || rt.uiPassHash == "" {
+		return false
+	}
+	return secureEqual(hashUIPassword(rt.uiSalt, candidate), rt.uiPassHash)
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if strings.Contains(strings.ToLower(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("CF-Visitor")), "https")
+}
+
+func (rt *runtimeState) getUISession(r *http.Request) (string, uiSession, bool) {
+	c, err := r.Cookie("fik_ui")
+	if err != nil || c.Value == "" {
+		return "", uiSession{}, false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	sess, ok := rt.uiSessions[c.Value]
+	if !ok {
+		return "", uiSession{}, false
+	}
+	if time.Now().After(sess.ExpiresAt) {
+		delete(rt.uiSessions, c.Value)
+		return "", uiSession{}, false
+	}
+	return c.Value, sess, true
+}
+
+func (rt *runtimeState) checkLoginRateLimitLocked(ip string) int {
+	now := time.Now()
+	globalKept := rt.globalLoginFails[:0]
+	for _, t := range rt.globalLoginFails {
+		if now.Sub(t) < uiLoginWindow {
+			globalKept = append(globalKept, t)
+		}
+	}
+	rt.globalLoginFails = globalKept
+	if len(rt.globalLoginFails) >= uiLoginMaxGlobalFails {
+		return 60
+	}
+	list := rt.ipLoginFails[ip]
+	ipKept := list[:0]
+	for _, t := range list {
+		if now.Sub(t) < uiLoginWindow {
+			ipKept = append(ipKept, t)
+		}
+	}
+	rt.ipLoginFails[ip] = ipKept
+	if len(ipKept) >= uiLoginMaxIPFails {
+		return 60
+	}
+	return 0
+}
+
+func (rt *runtimeState) recordLoginFailureLocked(ip string) {
+	now := time.Now()
+	rt.globalLoginFails = append(rt.globalLoginFails, now)
+	rt.ipLoginFails[ip] = append(rt.ipLoginFails[ip], now)
+}
+
+func (rt *runtimeState) snapshotConfig() config {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.cfg
+}
+
+func (rt *runtimeState) recordActivity(entry activityEntry) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.activity = append([]activityEntry{entry}, rt.activity...)
+	if len(rt.activity) > maxActivityLogs {
+		rt.activity = rt.activity[:maxActivityLogs]
+	}
+}
+
+func currentModeLabel(cfg config) string {
+	if cfg.ReadOnly {
+		return "read-only"
+	}
+	if cfg.NoShell {
+		return "no-shell"
+	}
+	extras := []string{}
+	if cfg.NoSudo {
+		extras = append(extras, "no-sudo")
+	}
+	if cfg.NoRoot {
+		extras = append(extras, "no-root")
+	}
+	if len(extras) > 0 {
+		return "full (" + strings.Join(extras, ", ") + ")"
+	}
+	return "full"
+}
+
+func checkShellPolicy(cfg config, command string) string {
+	if cfg.NoSudo && noSudoRe.MatchString(command) {
+		return "Command blocked by no-sudo policy."
+	}
+	if cfg.NoRoot {
+		if noRootRe.MatchString(command) {
+			return "Command blocked by no-root policy."
+		}
+		home := cfg.Home
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		homeNorm := filepath.Clean(home)
+		if homeNorm != "/root" && !strings.HasPrefix(homeNorm, "/root/") && noRootPathRe.MatchString(command) {
+			return "Command blocked by no-root policy."
+		}
+	}
+	return ""
+}
+
 func verifyBearer(r *http.Request, expected string) bool {
 	auth := r.Header.Get("Authorization")
 	alt := r.Header.Get("X-Api-Key")
@@ -224,12 +439,7 @@ func verifyBearer(r *http.Request, expected string) bool {
 	} else {
 		candidate = strings.TrimSpace(alt)
 	}
-	if candidate == "" {
-		return false
-	}
-	a := sha256.Sum256([]byte(candidate))
-	b := sha256.Sum256([]byte(expected))
-	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
+	return secureEqual(candidate, expected)
 }
 
 func resolveConfinedPath(rootDir, rel string) (string, string, error) {
@@ -316,19 +526,13 @@ func runHostInfo(cfg config) map[string]any {
 	if out, err := exec.CommandContext(ctx, "df", "-h", cfg.Home).Output(); err == nil {
 		disk = strings.TrimSpace(string(out))
 	}
-	mode := "full"
-	if cfg.ReadOnly {
-		mode = "read-only"
-	} else if cfg.NoShell {
-		mode = "no-shell"
-	}
 	return map[string]any{
 		"hostname": hostname,
 		"platform": runtime.GOOS,
 		"arch":     runtime.GOARCH,
 		"runtime":  "go " + runtime.Version(),
 		"home":     cfg.Home,
-		"mode":     mode,
+		"mode":     currentModeLabel(cfg),
 		"disk":     disk,
 	}
 }
@@ -783,6 +987,9 @@ func runShellExec(cfg config, command, relCwd string, timeoutMs float64) (map[st
 	if len(command) > 4000 {
 		return nil, errors.New("command exceeds 4000 character limit")
 	}
+	if policyErr := checkShellPolicy(cfg, command); policyErr != "" {
+		return nil, errors.New(policyErr)
+	}
 	_, cwd, err := resolveConfinedPath(cfg.Home, relCwd)
 	if err != nil {
 		return nil, err
@@ -947,6 +1154,560 @@ func sendJSON(w http.ResponseWriter, status int, data any) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(data)
+}
+
+func sendHTML(w http.ResponseWriter, status int, html string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, html)
+}
+
+func renderWebUIHTML() string {
+	return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>fik Control Panel</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;font-size:14px;line-height:1.5}
+  .wrap{max-width:960px;margin:0 auto;padding:24px 16px}
+  .card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:18px;margin-bottom:16px}
+  .top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}
+  h1{font-size:18px;margin:0;font-weight:600}
+  h2{font-size:14px;margin:0 0 10px;font-weight:600}
+  p.muted{color:#64748b;font-size:12px;margin:4px 0 0}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+  label.row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #f1f5f9;cursor:pointer}
+  label.row:last-child{border-bottom:0}
+  .row-title{font-weight:500;font-size:13px}
+  .row-sub{color:#64748b;font-size:11px;display:block}
+  input[type=password],input[type=text]{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;font-family:inherit;background:#fff;color:#0f172a}
+  input:focus{outline:2px solid #0f172a;outline-offset:1px}
+  button{padding:7px 12px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:12px;font-weight:500;cursor:pointer}
+  button.primary{background:#0f172a;color:#fff;border-color:#0f172a}
+  button.active{background:#0f172a;color:#fff;border-color:#0f172a}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .btns{display:flex;flex-wrap:wrap;gap:6px}
+  .msg{font-size:12px;margin-top:8px;min-height:16px;color:#0f766e}
+  .msg.err{color:#b91c1c}
+  .warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:6px;padding:8px 10px;font-size:12px;margin-bottom:12px}
+  .login-box{max-width:360px;margin:80px auto}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .table-wrap{overflow-x:auto;border:1px solid #e2e8f0;border-radius:6px}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #f1f5f9;vertical-align:top}
+  th{background:#f8fafc;color:#475569;font-weight:600;white-space:nowrap}
+  td.cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-word;max-width:380px}
+  tr.blocked td{background:#fef2f2}
+  .status-err{color:#b91c1c;font-weight:600}
+  .status-ok{color:#047857;font-weight:500}
+  .hidden{display:none}
+  .meta-line{font-size:12px;color:#475569;margin-top:4px;word-break:break-all}
+  .field{margin-bottom:10px}
+  .field label{display:block;font-size:12px;color:#334155;margin-bottom:4px;font-weight:500}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="login-view" class="card login-box">
+    <h1>fik Control Panel</h1>
+    <p class="muted">Enter the 6-digit password printed in your terminal when fik started (or your updated password).</p>
+    <form id="login-form" style="margin-top:14px">
+      <div class="field">
+        <label for="login-pass">Password</label>
+        <input id="login-pass" type="password" autocomplete="current-password" placeholder="6-digit password" required />
+      </div>
+      <button class="primary" type="submit" style="width:100%">Unlock</button>
+      <div id="login-msg" class="msg err"></div>
+    </form>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <div class="top">
+      <div>
+        <h1 id="title">fik</h1>
+        <div class="meta-line mono" id="meta"></div>
+      </div>
+      <div class="btns">
+        <button id="refresh-all" type="button">Refresh</button>
+        <button id="logout-btn" type="button">Sign out</button>
+      </div>
+    </div>
+
+    <div id="pw-warn" class="warn hidden">You are still using the temporary 6-digit startup password. Change it below to a custom password (minimum 6 characters).</div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Agent Permissions</h2>
+        <p class="muted">Applied immediately to incoming MCP and REST API requests.</p>
+        <div style="margin-top:8px">
+          <label class="row"><span><span class="row-title">Read-only</span><span class="row-sub">Block file edits, deletes, cPanel changes, and shell</span></span><input id="perm-readOnly" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No shell</span><span class="row-sub">Disable shell_exec completely</span></span><input id="perm-noShell" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No sudo</span><span class="row-sub">Block sudo, su, doas, pkexec, and visudo</span></span><input id="perm-noSudo" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Block system paths and root-level commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
+        </div>
+        <div id="perm-msg" class="msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>Keepalive / Background</h2>
+        <p class="muted">Choose how to keep the local service active between commands.</p>
+        <div class="btns" style="margin-top:12px" id="ka-buttons">
+          <button type="button" data-ka="off">Off</button>
+          <button type="button" data-ka="ping">Ping (60s)</button>
+          <button type="button" data-ka="tmux">tmux</button>
+          <button type="button" data-ka="screen">screen</button>
+          <button type="button" data-ka="nohup">nohup</button>
+        </div>
+        <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
+        <div id="ka-msg" class="msg"></div>
+
+        <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
+        <h2>Change Password</h2>
+        <form id="pw-form">
+          <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required /></div>
+          <div class="field"><label for="pw-new">New password (min 6 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="6" required /></div>
+          <button class="primary" type="submit">Update password</button>
+          <div id="pw-msg" class="msg"></div>
+        </form>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="top" style="margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">Incoming Requests &amp; Commands</h2>
+          <p class="muted">Shows exact UTC date/time, tool or endpoint, command/path sent by your agent, and status.</p>
+        </div>
+        <div class="btns" style="align-items:center">
+          <input id="log-filter" type="text" placeholder="Filter commands..." style="width:170px;padding:5px 8px;font-size:12px" />
+          <label style="font-size:12px;color:#475569;display:flex;align-items:center;gap:4px"><input id="auto-refresh" type="checkbox" checked />Auto</label>
+          <button id="logs-refresh" type="button">Reload</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date / Time (UTC)</th><th>Action</th><th>Command / Path</th><th>Status</th><th>Time</th><th>IP</th></tr></thead>
+          <tbody id="logs-body"><tr><td colspan="6" style="color:#64748b">No requests yet.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  let csrf = '';
+  let allLogs = [];
+  let timer = null;
+  const $ = (id) => document.getElementById(id);
+
+  function setMsg(id, text, isErr) {
+    const el = $(id);
+    el.textContent = text || '';
+    el.className = 'msg' + (isErr ? ' err' : '');
+  }
+
+  async function api(path, opts) {
+    const o = Object.assign({ headers: {} }, opts || {});
+    if (o.body && typeof o.body === 'object') {
+      o.headers['Content-Type'] = 'application/json';
+      o.body = JSON.stringify(o.body);
+    }
+    if (csrf && o.method && o.method !== 'GET') {
+      o.headers['X-FIK-CSRF'] = csrf;
+    }
+    const r = await fetch(path, o);
+    const data = await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, data };
+  }
+
+  function showLogin() {
+    $('login-view').classList.remove('hidden');
+    $('app-view').classList.add('hidden');
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function showApp(state) {
+    csrf = state.csrf || csrf;
+    $('login-view').classList.add('hidden');
+    $('app-view').classList.remove('hidden');
+    $('title').textContent = 'fik v' + state.version + ' — ' + state.mode;
+    $('meta').textContent = 'Root: ' + state.home + '  |  MCP: ' + (state.mcpUrl || '/mcp');
+    $('pw-warn').classList.toggle('hidden', !!state.passwordChanged);
+    for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
+      $('perm-' + k).checked = !!state.permissions[k];
+    }
+    const ka = state.keepalive || {};
+    const avail = ka.available || {};
+    for (const btn of $('ka-buttons').querySelectorAll('button')) {
+      const m = btn.getAttribute('data-ka');
+      btn.classList.toggle('active', (ka.mode || 'off') === m);
+      if (m === 'tmux' || m === 'screen' || m === 'nohup') {
+        btn.disabled = !avail[m];
+        btn.title = avail[m] ? 'Available on host' : m + ' not installed on host';
+      }
+    }
+    const parts = ['Active: ' + (ka.mode || 'off')];
+    if (ka.pid) parts.push('Worker PID: ' + ka.pid);
+    if (ka.lastPingAt) parts.push('Last ping: ' + ka.lastPingAt);
+    if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push('Pings: ' + ka.pingCount);
+    $('ka-status').textContent = parts.join('  |  ');
+    if (!timer && $('auto-refresh').checked) {
+      timer = setInterval(() => { loadLogs(); }, 3000);
+    }
+  }
+
+  function renderLogs() {
+    const q = $('log-filter').value.trim().toLowerCase();
+    const rows = q ? allLogs.filter((e) => (e.time + ' ' + e.action + ' ' + e.command + ' ' + e.ip + ' ' + (e.error || '')).toLowerCase().includes(q)) : allLogs;
+    const tb = $('logs-body');
+    tb.textContent = '';
+    if (!rows.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.style.color = '#64748b';
+      td.textContent = 'No matching requests.';
+      tr.appendChild(td);
+      tb.appendChild(tr);
+      return;
+    }
+    for (const e of rows) {
+      const tr = document.createElement('tr');
+      if (e.blocked || e.status >= 400) tr.className = 'blocked';
+      const cells = [
+        e.time || '-',
+        e.action || e.method || '-',
+        (e.command || '-') + (e.error ? ' [' + e.error + ']' : ''),
+        String(e.status || '-'),
+        (e.durationMs !== undefined ? e.durationMs + 'ms' : '-'),
+        e.ip || '-',
+      ];
+      cells.forEach((val, idx) => {
+        const td = document.createElement('td');
+        if (idx === 2) td.className = 'cmd';
+        if (idx === 3) td.className = e.status >= 400 ? 'status-err' : 'status-ok';
+        if (idx === 0) td.className = 'mono';
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    }
+  }
+
+  async function loadState() {
+    const r = await api('/ui/api/state');
+    if (r.status === 401) { showLogin(); return false; }
+    if (r.ok && r.data.ok) { showApp(r.data); return true; }
+    return false;
+  }
+
+  async function loadLogs() {
+    const r = await api('/ui/api/logs?limit=150');
+    if (r.status === 401) { showLogin(); return; }
+    if (r.ok && Array.isArray(r.data.entries)) {
+      allLogs = r.data.entries;
+      renderLogs();
+    }
+  }
+
+  $('login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    setMsg('login-msg', '', true);
+    const r = await api('/ui/api/login', { method: 'POST', body: { password: $('login-pass').value } });
+    if (!r.ok) { setMsg('login-msg', r.data.error || 'Invalid password.', true); return; }
+    $('login-pass').value = '';
+    csrf = r.data.csrf || '';
+    await loadState();
+    await loadLogs();
+  });
+
+  $('logout-btn').addEventListener('click', async () => {
+    await api('/ui/api/logout', { method: 'POST' });
+    csrf = '';
+    showLogin();
+  });
+
+  $('refresh-all').addEventListener('click', async () => { await loadState(); await loadLogs(); });
+  $('logs-refresh').addEventListener('click', loadLogs);
+  $('log-filter').addEventListener('input', renderLogs);
+  $('auto-refresh').addEventListener('change', (ev) => {
+    if (ev.target.checked && !timer) timer = setInterval(loadLogs, 3000);
+    if (!ev.target.checked && timer) { clearInterval(timer); timer = null; }
+  });
+
+  for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
+    $('perm-' + k).addEventListener('change', async () => {
+      const body = {
+        readOnly: $('perm-readOnly').checked,
+        noShell: $('perm-noShell').checked,
+        noSudo: $('perm-noSudo').checked,
+        noRoot: $('perm-noRoot').checked,
+      };
+      const r = await api('/ui/api/permissions', { method: 'POST', body });
+      if (!r.ok) { setMsg('perm-msg', r.data.error || 'Failed to save.', true); await loadState(); return; }
+      setMsg('perm-msg', 'Permissions updated.', false);
+      showApp(r.data);
+    });
+  }
+
+  for (const btn of $('ka-buttons').querySelectorAll('button')) {
+    btn.addEventListener('click', async () => {
+      const mode = btn.getAttribute('data-ka');
+      const r = await api('/ui/api/keepalive', { method: 'POST', body: { mode } });
+      if (!r.ok) { setMsg('ka-msg', r.data.error || 'Failed to update keepalive.', true); return; }
+      setMsg('ka-msg', 'Keepalive set to ' + mode + '.', false);
+      showApp(r.data);
+    });
+  }
+
+  $('pw-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const cur = $('pw-cur').value;
+    const nw = $('pw-new').value;
+    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
+    const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
+    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
+    $('pw-cur').value = '';
+    $('pw-new').value = '';
+    csrf = r.data.csrf || csrf;
+    setMsg('pw-msg', 'Password updated.', false);
+    await loadState();
+  });
+
+  loadState().then((ok) => { if (ok) loadLogs(); });
+})();
+</script>
+</body>
+</html>`
+}
+
+func summarizeCommandDetail(toolOrPath string, args map[string]any) string {
+	if args == nil {
+		return ""
+	}
+	str := func(k string) string {
+		if v, ok := args[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	switch {
+	case toolOrPath == "shell_exec" || toolOrPath == "/api/v1/shell/exec":
+		cmd := strings.ReplaceAll(strings.ReplaceAll(str("command"), "\r", " "), "\n", " ")
+		if len(cmd) > 240 {
+			cmd = cmd[:240]
+		}
+		return cmd
+	case toolOrPath == "fs_write" || toolOrPath == "fs_read" || toolOrPath == "fs_patch" ||
+		toolOrPath == "fs_delete" || toolOrPath == "fs_list" || toolOrPath == "log_tail" ||
+		strings.HasPrefix(toolOrPath, "/api/v1/fs/") || toolOrPath == "/api/v1/logs/tail":
+		q := ""
+		if qv := str("query"); qv != "" {
+			q = `query="` + qv + `" `
+		}
+		res := strings.TrimSpace(q + str("path"))
+		if len(res) > 200 {
+			res = res[:200]
+		}
+		return res
+	case toolOrPath == "cpanel_uapi" || toolOrPath == "/api/v1/cpanel/uapi":
+		m := str("module")
+		fn := str("func")
+		if m != "" || fn != "" {
+			return m + "." + fn
+		}
+	}
+	return ""
+}
+
+func detectKeepaliveTools() map[string]bool {
+	has := func(name string) bool {
+		_, err := exec.LookPath(name)
+		return err == nil
+	}
+	return map[string]bool{
+		"tmux":   has("tmux"),
+		"screen": has("screen"),
+		"nohup":  has("nohup"),
+	}
+}
+
+func (rt *runtimeState) stopKeepaliveWorkerLocked() {
+	if rt.kaStop != nil {
+		close(rt.kaStop)
+		rt.kaStop = nil
+	}
+	if rt.kaPID > 0 {
+		killPID(rt.kaPID)
+		rt.kaPID = 0
+	}
+	_ = exec.Command("tmux", "kill-session", "-t", kaSessionName).Start()
+	_ = exec.Command("screen", "-S", kaSessionName, "-X", "quit").Start()
+}
+
+func (rt *runtimeState) stopKeepaliveWorker() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.stopKeepaliveWorkerLocked()
+	rt.kaMode = "off"
+}
+
+func (rt *runtimeState) applyKeepaliveMode(port int, mode string) error {
+	switch mode {
+	case "off", "ping", "tmux", "screen", "nohup":
+	default:
+		return errors.New("invalid keepalive mode; use off, ping, tmux, screen, or nohup")
+	}
+	rt.mu.Lock()
+	rt.stopKeepaliveWorkerLocked()
+	rt.kaMode = "off"
+
+	if mode == "off" {
+		rt.mu.Unlock()
+		if st := readState(); st != nil {
+			st.KeepalivePID = 0
+			st.KeepaliveMode = "off"
+			_ = writeState(*st)
+		}
+		return nil
+	}
+
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	if mode == "ping" {
+		stopCh := make(chan struct{})
+		rt.kaStop = stopCh
+		rt.kaMode = "ping"
+		rt.mu.Unlock()
+
+		pingOnce := func() {
+			client := &http.Client{Timeout: 5 * time.Second}
+			resp, err := client.Get(healthURL)
+			if err == nil {
+				_ = resp.Body.Close()
+				rt.mu.Lock()
+				rt.kaLastPingAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+				rt.kaPingCount++
+				rt.mu.Unlock()
+			}
+		}
+		pingOnce()
+		go func() {
+			ticker := time.NewTicker(60 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ticker.C:
+					pingOnce()
+				}
+			}
+		}()
+		if st := readState(); st != nil {
+			st.KeepalivePID = 0
+			st.KeepaliveMode = "ping"
+			_ = writeState(*st)
+		}
+		return nil
+	}
+
+	avail := detectKeepaliveTools()
+	if !avail[mode] {
+		rt.mu.Unlock()
+		return fmt.Errorf("%s is not installed on this host", mode)
+	}
+	pingCmd := fmt.Sprintf("while true; do curl -fsS --max-time 5 %s >/dev/null 2>&1 || true; sleep 60; done", healthURL)
+	var cmd *exec.Cmd
+	switch mode {
+	case "tmux":
+		cmd = exec.Command("tmux", "new-session", "-d", "-s", kaSessionName, "--", "sh", "-c", pingCmd)
+	case "screen":
+		cmd = exec.Command("screen", "-dmS", kaSessionName, "sh", "-c", pingCmd)
+	default:
+		cmd = exec.Command("nohup", "sh", "-c", pingCmd)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		rt.mu.Unlock()
+		return err
+	}
+	pid := 0
+	if mode == "nohup" && cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	rt.kaPID = pid
+	rt.kaMode = mode
+	rt.kaLastPingAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	rt.kaPingCount++
+	rt.mu.Unlock()
+	if st := readState(); st != nil {
+		st.KeepalivePID = pid
+		st.KeepaliveMode = mode
+		_ = writeState(*st)
+	}
+	return nil
+}
+
+func (rt *runtimeState) buildUIStatePayload(csrf string) map[string]any {
+	st := readState()
+	avail := detectKeepaliveTools()
+	rt.mu.Lock()
+	cfg := rt.cfg
+	pwChanged := rt.passwordChanged
+	kaMode := rt.kaMode
+	kaPID := rt.kaPID
+	kaLast := rt.kaLastPingAt
+	kaCount := rt.kaPingCount
+	rt.mu.Unlock()
+
+	var pidOut any
+	if kaPID > 0 {
+		pidOut = kaPID
+	}
+	var lastOut any
+	if kaLast != "" {
+		lastOut = kaLast
+	}
+	mcpURL := ""
+	apiURL := ""
+	startedAt := ""
+	if st != nil {
+		mcpURL = st.MCPURL
+		apiURL = st.APIURL
+		startedAt = st.StartedAt
+	}
+	return map[string]any{
+		"ok":      true,
+		"version": version,
+		"mode":    currentModeLabel(cfg),
+		"permissions": map[string]bool{
+			"readOnly": cfg.ReadOnly,
+			"noShell":  cfg.NoShell,
+			"noSudo":   cfg.NoSudo,
+			"noRoot":   cfg.NoRoot,
+		},
+		"passwordChanged": pwChanged,
+		"keepalive": map[string]any{
+			"mode":       kaMode,
+			"pid":        pidOut,
+			"lastPingAt": lastOut,
+			"pingCount":  kaCount,
+			"available":  avail,
+		},
+		"home":      cfg.Home,
+		"mcpUrl":    mcpURL,
+		"apiUrl":    apiURL,
+		"startedAt": startedAt,
+		"csrf":      csrf,
+	}
 }
 
 func readJSONBody(r *http.Request) (map[string]any, error) {
@@ -1276,10 +2037,11 @@ func probePublicAuth(tunnelURL, apiKey string) probeResult {
 }
 
 type bgStatus struct {
-	Status string `json:"status"`
-	PID    int    `json:"pid,omitempty"`
-	Method string `json:"method,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Status     string `json:"status"`
+	PID        int    `json:"pid,omitempty"`
+	Method     string `json:"method,omitempty"`
+	UIPassword string `json:"uiPassword,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 func writeBgStatus(s bgStatus) {
@@ -1329,6 +2091,12 @@ func launchBackground(f flags) error {
 	}
 	if f.NoShell {
 		childArgs = append(childArgs, "--no-shell")
+	}
+	if f.NoSudo {
+		childArgs = append(childArgs, "--no-sudo")
+	}
+	if f.NoRoot {
+		childArgs = append(childArgs, "--no-root")
 	}
 	if f.NoTunnel {
 		childArgs = append(childArgs, "--no-tunnel")
@@ -1400,7 +2168,13 @@ func launchBackground(f flags) error {
 				st.SessionName = bgSessionName
 			}
 			_ = writeState(*st)
-			printBanner(*st)
+			display := *st
+			if bgNow := readBgStatus(); bgNow != nil && bgNow.UIPassword != "" {
+				display.UIPassword = bgNow.UIPassword
+				bgNow.UIPassword = ""
+				writeBgStatus(*bgNow)
+			}
+			printBanner(display)
 			return nil
 		}
 		if bg := readBgStatus(); bg != nil {
@@ -1432,6 +2206,14 @@ func printBanner(st stateFile) {
 	fmt.Println(border)
 	fmt.Println("fik is live. Paste this into your AI agent to install the MCP:")
 	fmt.Println(border)
+	uiURL := st.UIURL
+	if uiURL == "" {
+		uiURL = st.TunnelURL + "/"
+	}
+	fmt.Printf("Web UI:   %s\n", uiURL)
+	if st.UIPassword != "" {
+		fmt.Printf("Password: %s  (change it in the Web UI, min 6 chars)\n", st.UIPassword)
+	}
 	fmt.Printf("MCP URL:  %s\n", st.MCPURL)
 	fmt.Printf("API URL:  %s\n", st.APIURL)
 	fmt.Printf("API Key:  %s\n", st.APIKey)
@@ -1535,6 +2317,10 @@ func parseArgs(argv []string) (string, flags, error) {
 			f.ReadOnly = true
 		case "--no-shell":
 			f.NoShell = true
+		case "--no-sudo":
+			f.NoSudo = true
+		case "--no-root":
+			f.NoRoot = true
 		case "--no-tunnel":
 			f.NoTunnel = true
 		case "--keepalive":
@@ -1598,27 +2384,250 @@ func runServe(f flags) error {
 	if apiKey == "" {
 		return errors.New("missing API key (expected FIK_API_KEY env or --key flag)")
 	}
-	cfg := config{APIKey: apiKey, ReadOnly: f.ReadOnly, NoShell: f.NoShell, Home: f.Home}
+	uiPassword := os.Getenv("FIK_UI_PASSWORD")
+	if uiPassword == "" {
+		uiPassword = generateUIPassword()
+	}
+	salt := randomHex(16)
+	rt := &runtimeState{
+		cfg:          config{APIKey: apiKey, ReadOnly: f.ReadOnly, NoShell: f.NoShell, NoSudo: f.NoSudo, NoRoot: f.NoRoot, Home: f.Home},
+		uiSalt:       salt,
+		uiPassHash:   hashUIPassword(salt, uiPassword),
+		uiSessions:   map[string]uiSession{},
+		ipLoginFails: map[string][]time.Time{},
+		activity:     []activityEntry{},
+		kaMode:       "off",
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
 		started := time.Now()
+		pathname := r.URL.Path
+		ip := clientIP(r)
 		detail := "-"
+		cmdSummary := ""
+		blockedErr := ""
 		w := &statusRecorder{ResponseWriter: rw, status: 200}
 		defer func() {
-			if r.URL.Path == "/health" && r.Method == http.MethodGet {
+			if (pathname == "/health" && r.Method == http.MethodGet) || pathname == "/" || pathname == "/ui" || strings.HasPrefix(pathname, "/ui/api/") {
 				return
 			}
-			appendAuditLog(w.status, time.Since(started).Milliseconds(), r.Method, r.URL.Path, detail, clientIP(r))
+			nowISO := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+			durMs := time.Since(started).Milliseconds()
+			logDetail := detail
+			if cmdSummary != "" {
+				logDetail = detail + " " + cmdSummary
+			}
+			appendAuditLog(w.status, durMs, r.Method, pathname, logDetail, ip)
+			action := detail
+			if action == "-" {
+				action = r.Method + " " + pathname
+			}
+			command := cmdSummary
+			if command == "" {
+				command = pathname
+			}
+			rt.recordActivity(activityEntry{
+				Time:       nowISO,
+				Status:     w.status,
+				DurationMs: durMs,
+				Method:     r.Method,
+				Path:       pathname,
+				Action:     action,
+				Command:    command,
+				Blocked:    blockedErr != "",
+				Error:      blockedErr,
+				IP:         ip,
+			})
 		}()
-		if r.URL.Path == "/health" && r.Method == http.MethodGet {
+
+		if pathname == "/health" && r.Method == http.MethodGet {
 			sendJSON(w, 200, map[string]any{"ok": true, "service": "fik"})
 			return
 		}
+		if (pathname == "/" || pathname == "/ui") && r.Method == http.MethodGet {
+			sendHTML(w, 200, renderWebUIHTML())
+			return
+		}
+		if strings.HasPrefix(pathname, "/ui/api/") {
+			if pathname == "/ui/api/login" && r.Method == http.MethodPost {
+				rt.mu.Lock()
+				retryAfter := rt.checkLoginRateLimitLocked(ip)
+				if retryAfter > 0 {
+					rt.mu.Unlock()
+					w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+					sendJSON(w, 429, map[string]any{"error": "Too many failed attempts. Try again in 60 seconds."})
+					return
+				}
+				rt.mu.Unlock()
+				body, bErr := readJSONBody(r)
+				if bErr != nil {
+					sendJSON(w, 400, map[string]any{"error": bErr.Error()})
+					return
+				}
+				pw, _ := body["password"].(string)
+				rt.mu.Lock()
+				if !rt.verifyUIPasswordLocked(pw) {
+					rt.recordLoginFailureLocked(ip)
+					rt.mu.Unlock()
+					sendJSON(w, 401, map[string]any{"error": "Invalid password."})
+					return
+				}
+				delete(rt.ipLoginFails, ip)
+				token := randomHex(32)
+				csrf := randomHex(24)
+				rt.uiSessions[token] = uiSession{CSRF: csrf, ExpiresAt: time.Now().Add(uiSessionTTL)}
+				pwChanged := rt.passwordChanged
+				rt.mu.Unlock()
+				cookie := fmt.Sprintf("fik_ui=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400", token)
+				if isHTTPSRequest(r) {
+					cookie += "; Secure"
+				}
+				w.Header().Set("Set-Cookie", cookie)
+				sendJSON(w, 200, map[string]any{"ok": true, "csrf": csrf, "passwordChanged": pwChanged})
+				return
+			}
+
+			sessToken, sess, ok := rt.getUISession(r)
+			if !ok {
+				sendJSON(w, 401, map[string]any{"error": "Authentication required."})
+				return
+			}
+			if r.Method == http.MethodPost {
+				if !secureEqual(r.Header.Get("X-FIK-CSRF"), sess.CSRF) {
+					sendJSON(w, 403, map[string]any{"error": "Invalid CSRF token."})
+					return
+				}
+			}
+			switch {
+			case pathname == "/ui/api/logout" && r.Method == http.MethodPost:
+				rt.mu.Lock()
+				delete(rt.uiSessions, sessToken)
+				rt.mu.Unlock()
+				cookie := "fik_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+				if isHTTPSRequest(r) {
+					cookie += "; Secure"
+				}
+				w.Header().Set("Set-Cookie", cookie)
+				sendJSON(w, 200, map[string]any{"ok": true})
+			case pathname == "/ui/api/state" && r.Method == http.MethodGet:
+				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF))
+			case pathname == "/ui/api/logs" && r.Method == http.MethodGet:
+				limit := 100
+				if raw := r.URL.Query().Get("limit"); raw != "" {
+					if n, err := strconv.Atoi(raw); err == nil {
+						limit = n
+					}
+				}
+				if limit < 1 {
+					limit = 1
+				}
+				if limit > maxActivityLogs {
+					limit = maxActivityLogs
+				}
+				rt.mu.Lock()
+				if limit > len(rt.activity) {
+					limit = len(rt.activity)
+				}
+				entries := make([]activityEntry, limit)
+				copy(entries, rt.activity[:limit])
+				rt.mu.Unlock()
+				sendJSON(w, 200, map[string]any{"ok": true, "entries": entries})
+			case pathname == "/ui/api/permissions" && r.Method == http.MethodPost:
+				body, bErr := readJSONBody(r)
+				if bErr != nil {
+					sendJSON(w, 400, map[string]any{"error": bErr.Error()})
+					return
+				}
+				rt.mu.Lock()
+				if v, ok := body["readOnly"].(bool); ok {
+					rt.cfg.ReadOnly = v
+				}
+				if v, ok := body["noShell"].(bool); ok {
+					rt.cfg.NoShell = v
+				}
+				if v, ok := body["noSudo"].(bool); ok {
+					rt.cfg.NoSudo = v
+				}
+				if v, ok := body["noRoot"].(bool); ok {
+					rt.cfg.NoRoot = v
+				}
+				cfgNow := rt.cfg
+				rt.mu.Unlock()
+				if st := readState(); st != nil {
+					st.Mode = currentModeLabel(cfgNow)
+					st.Permissions = &permissionsState{
+						ReadOnly: cfgNow.ReadOnly,
+						NoShell:  cfgNow.NoShell,
+						NoSudo:   cfgNow.NoSudo,
+						NoRoot:   cfgNow.NoRoot,
+					}
+					_ = writeState(*st)
+				}
+				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF))
+			case pathname == "/ui/api/password" && r.Method == http.MethodPost:
+				body, bErr := readJSONBody(r)
+				if bErr != nil {
+					sendJSON(w, 400, map[string]any{"error": bErr.Error()})
+					return
+				}
+				currPw, _ := body["currentPassword"].(string)
+				nextPw, _ := body["newPassword"].(string)
+				rt.mu.Lock()
+				if !rt.verifyUIPasswordLocked(currPw) {
+					rt.mu.Unlock()
+					sendJSON(w, 401, map[string]any{"error": "Current password is incorrect."})
+					return
+				}
+				if len(nextPw) < 6 || len(nextPw) > 128 {
+					rt.mu.Unlock()
+					sendJSON(w, 400, map[string]any{"error": "New password must be 6-128 characters."})
+					return
+				}
+				newSalt := randomHex(16)
+				rt.uiSalt = newSalt
+				rt.uiPassHash = hashUIPassword(newSalt, nextPw)
+				rt.passwordChanged = true
+				newCSRF := randomHex(24)
+				rt.uiSessions = map[string]uiSession{
+					sessToken: {CSRF: newCSRF, ExpiresAt: time.Now().Add(uiSessionTTL)},
+				}
+				rt.mu.Unlock()
+				if st := readState(); st != nil {
+					st.UIPasswordChanged = true
+					_ = writeState(*st)
+				}
+				sendJSON(w, 200, map[string]any{"ok": true, "csrf": newCSRF})
+			case pathname == "/ui/api/keepalive" && r.Method == http.MethodPost:
+				body, bErr := readJSONBody(r)
+				if bErr != nil {
+					sendJSON(w, 400, map[string]any{"error": bErr.Error()})
+					return
+				}
+				mode, _ := body["mode"].(string)
+				if mode == "" {
+					mode = "off"
+				}
+				rt.mu.Lock()
+				p := rt.port
+				rt.mu.Unlock()
+				if err := rt.applyKeepaliveMode(p, mode); err != nil {
+					sendJSON(w, 400, map[string]any{"error": err.Error()})
+					return
+				}
+				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF))
+			default:
+				sendJSON(w, 404, map[string]any{"error": "Not found."})
+			}
+			return
+		}
+
+		cfg := rt.snapshotConfig()
 		if !verifyBearer(r, cfg.APIKey) {
 			sendJSON(w, 401, map[string]any{"error": "Unauthorized. Provide Authorization: Bearer <api_key>."})
 			return
 		}
-		if r.URL.Path == "/mcp" {
+		if pathname == "/mcp" {
 			reqProto := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
 			if isSupportedMCPVersion(reqProto) {
 				w.Header().Set("MCP-Protocol-Version", reqProto)
@@ -1629,7 +2638,7 @@ func runServe(f flags) error {
 		var out any
 		var err error
 		switch {
-		case r.URL.Path == "/mcp" && r.Method == http.MethodGet:
+		case pathname == "/mcp" && r.Method == http.MethodGet:
 			names := []string{}
 			for _, t := range toolDefinitions(cfg) {
 				if n, ok := t["name"].(string); ok {
@@ -1638,10 +2647,11 @@ func runServe(f flags) error {
 			}
 			sendJSON(w, 200, map[string]any{"name": "fik-host", "version": version, "transport": "streamable-http", "protocolVersions": supportedMCPVersions, "tools": names})
 			return
-		case r.URL.Path == "/mcp" && r.Method == http.MethodPost:
+		case pathname == "/mcp" && r.Method == http.MethodPost:
 			body, bErr := readJSONBody(r)
 			if bErr != nil {
-				sendJSON(w, 400, map[string]any{"error": bErr.Error()})
+				blockedErr = bErr.Error()
+				sendJSON(w, 400, map[string]any{"error": blockedErr})
 				return
 			}
 			if m, ok := body["method"].(string); ok {
@@ -1649,6 +2659,8 @@ func runServe(f flags) error {
 					if params, ok := body["params"].(map[string]any); ok {
 						if name, ok := params["name"].(string); ok && name != "" {
 							detail = "tools/call:" + name
+							subArgs, _ := params["arguments"].(map[string]any)
+							cmdSummary = summarizeCommandDetail(name, subArgs)
 						} else {
 							detail = m
 						}
@@ -1664,46 +2676,78 @@ func runServe(f flags) error {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+			if resMap, ok := reply["result"].(map[string]any); ok {
+				if isErr, ok := resMap["isError"].(bool); ok && isErr {
+					if content, ok := resMap["content"].([]map[string]any); ok && len(content) > 0 {
+						if txt, ok := content[0]["text"].(string); ok {
+							if len(txt) > 140 {
+								txt = txt[:140]
+							}
+							blockedErr = txt
+						}
+					}
+				}
+			}
 			sendJSON(w, 200, reply)
 			return
-		case r.URL.Path == "/api/v1/host/info" && r.Method == http.MethodGet:
+		case pathname == "/api/v1/host/info" && r.Method == http.MethodGet:
 			out = runHostInfo(cfg)
-		case r.URL.Path == "/api/v1/logs/tail" && r.Method == http.MethodGet:
+		case pathname == "/api/v1/logs/tail" && r.Method == http.MethodGet:
 			ln, _ := strconv.Atoi(r.URL.Query().Get("lines"))
-			out, err = runLogTail(cfg, r.URL.Query().Get("path"), ln)
-		case r.URL.Path == "/api/v1/proc/list" && r.Method == http.MethodGet:
+			p := r.URL.Query().Get("path")
+			if p == "" {
+				p = "tunnel"
+			}
+			cmdSummary = summarizeCommandDetail(pathname, map[string]any{"path": p})
+			out, err = runLogTail(cfg, p, ln)
+		case pathname == "/api/v1/proc/list" && r.Method == http.MethodGet:
 			out = runProcList()
-		case r.URL.Path == "/api/v1/cron/list" && r.Method == http.MethodGet:
+		case pathname == "/api/v1/cron/list" && r.Method == http.MethodGet:
 			out, err = runCronList()
-		case r.URL.Path == "/api/v1/fs/list" && r.Method == http.MethodGet:
-			out, err = runFsList(cfg, r.URL.Query().Get("path"))
-		case r.URL.Path == "/api/v1/fs/search" && r.Method == http.MethodGet:
+		case pathname == "/api/v1/fs/list" && r.Method == http.MethodGet:
+			p := r.URL.Query().Get("path")
+			if p == "" {
+				p = "."
+			}
+			cmdSummary = summarizeCommandDetail(pathname, map[string]any{"path": p})
+			out, err = runFsList(cfg, p)
+		case pathname == "/api/v1/fs/search" && r.Method == http.MethodGet:
 			cv := strings.ToLower(r.URL.Query().Get("content"))
 			mr, _ := strconv.Atoi(r.URL.Query().Get("maxResults"))
-			out, err = runFsSearch(cfg, r.URL.Query().Get("query"), r.URL.Query().Get("path"), cv == "true" || cv == "1", mr)
-		case r.URL.Path == "/api/v1/fs/read" && r.Method == http.MethodGet:
-			out, err = runFsRead(cfg, r.URL.Query().Get("path"))
-		case r.URL.Path == "/api/v1/fs/write" && r.Method == http.MethodPost:
+			q := r.URL.Query().Get("query")
+			p := r.URL.Query().Get("path")
+			if p == "" {
+				p = "."
+			}
+			cmdSummary = summarizeCommandDetail(pathname, map[string]any{"query": q, "path": p})
+			out, err = runFsSearch(cfg, q, p, cv == "true" || cv == "1", mr)
+		case pathname == "/api/v1/fs/read" && r.Method == http.MethodGet:
+			p := r.URL.Query().Get("path")
+			cmdSummary = summarizeCommandDetail(pathname, map[string]any{"path": p})
+			out, err = runFsRead(cfg, p)
+		case pathname == "/api/v1/fs/write" && r.Method == http.MethodPost:
 			body, bErr := readJSONBody(r)
 			if bErr != nil {
 				err = bErr
 			} else {
+				cmdSummary = summarizeCommandDetail(pathname, body)
 				p, _ := body["path"].(string)
 				c, _ := body["content"].(string)
 				out, err = runFsWrite(cfg, p, c)
 			}
-		case r.URL.Path == "/api/v1/fs/patch" && r.Method == http.MethodPost:
+		case pathname == "/api/v1/fs/patch" && r.Method == http.MethodPost:
 			body, bErr := readJSONBody(r)
 			if bErr != nil {
 				err = bErr
 			} else {
+				cmdSummary = summarizeCommandDetail(pathname, body)
 				p, _ := body["path"].(string)
 				s, _ := body["search"].(string)
 				rep, _ := body["replace"].(string)
 				all, _ := body["replaceAll"].(bool)
 				out, err = runFsPatch(cfg, p, s, rep, all)
 			}
-		case r.URL.Path == "/api/v1/fs/delete" && r.Method == http.MethodDelete:
+		case pathname == "/api/v1/fs/delete" && r.Method == http.MethodDelete:
 			body, bErr := readJSONBody(r)
 			if bErr != nil {
 				err = bErr
@@ -1712,24 +2756,27 @@ func runServe(f flags) error {
 				if p == "" {
 					p = r.URL.Query().Get("path")
 				}
+				cmdSummary = summarizeCommandDetail(pathname, map[string]any{"path": p})
 				rec, _ := body["recursive"].(bool)
 				out, err = runFsDelete(cfg, p, rec)
 			}
-		case r.URL.Path == "/api/v1/cpanel/uapi" && r.Method == http.MethodPost:
+		case pathname == "/api/v1/cpanel/uapi" && r.Method == http.MethodPost:
 			body, bErr := readJSONBody(r)
 			if bErr != nil {
 				err = bErr
 			} else {
+				cmdSummary = summarizeCommandDetail(pathname, body)
 				m, _ := body["module"].(string)
 				fn, _ := body["func"].(string)
 				sub, _ := body["args"].(map[string]any)
 				out, err = runCpanelUapi(cfg, m, fn, sub)
 			}
-		case r.URL.Path == "/api/v1/shell/exec" && r.Method == http.MethodPost:
+		case pathname == "/api/v1/shell/exec" && r.Method == http.MethodPost:
 			body, bErr := readJSONBody(r)
 			if bErr != nil {
 				err = bErr
 			} else {
+				cmdSummary = summarizeCommandDetail(pathname, body)
 				c, _ := body["command"].(string)
 				cwd, _ := body["cwd"].(string)
 				tm, _ := body["timeoutMs"].(float64)
@@ -1740,7 +2787,8 @@ func runServe(f flags) error {
 			return
 		}
 		if err != nil {
-			sendJSON(w, 400, map[string]any{"error": err.Error()})
+			blockedErr = err.Error()
+			sendJSON(w, 400, map[string]any{"error": blockedErr})
 			return
 		}
 		sendJSON(w, 200, out)
@@ -1751,6 +2799,17 @@ func runServe(f flags) error {
 		return err
 	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
+	rt.mu.Lock()
+	rt.port = actualPort
+	rt.mu.Unlock()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		rt.stopKeepaliveWorker()
+		_ = ln.Close()
+		os.Exit(0)
+	}()
 	ready, _ := json.Marshal(map[string]any{"ready": true, "port": actualPort, "pid": os.Getpid(), "keyHash": sha256Hex(apiKey)})
 	fmt.Println(string(ready))
 	return http.Serve(ln, mux)
@@ -1769,13 +2828,9 @@ func runStart(f flags) error {
 		fmt.Println("[fik] Stopped previous session.")
 	}
 	apiKey := randomAPIKey()
+	uiPassword := generateUIPassword()
 	expectedKeyHash := sha256Hex(apiKey)
-	mode := "full"
-	if f.ReadOnly {
-		mode = "read-only"
-	} else if f.NoShell {
-		mode = "no-shell"
-	}
+	mode := currentModeLabel(config{ReadOnly: f.ReadOnly, NoShell: f.NoShell, NoSudo: f.NoSudo, NoRoot: f.NoRoot, Home: f.Home})
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -1786,6 +2841,12 @@ func runStart(f flags) error {
 	}
 	if f.NoShell {
 		args = append(args, "--no-shell")
+	}
+	if f.NoSudo {
+		args = append(args, "--no-sudo")
+	}
+	if f.NoRoot {
+		args = append(args, "--no-root")
 	}
 	srvLogFile, err := os.OpenFile(serverLogFilePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -1799,7 +2860,7 @@ func runStart(f flags) error {
 	cmd := exec.Command(exe, args...)
 	cmd.Stdout = srvLogFile
 	cmd.Stderr = logFile
-	cmd.Env = append(os.Environ(), "FIK_API_KEY="+apiKey)
+	cmd.Env = append(os.Environ(), "FIK_API_KEY="+apiKey, "FIK_UI_PASSWORD="+uiPassword)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		_ = srvLogFile.Close()
@@ -1900,22 +2961,31 @@ func runStart(f flags) error {
 		}
 	}
 	st := stateFile{
-		Version:        version,
-		Runtime:        "go",
-		ServerPID:      info.PID,
-		TunnelPID:      tunnelPID,
-		WorkerPID:      workerPID,
-		BackgroundMode: bgMethod,
-		SessionName:    sessName,
-		PublicHealth:   publicHealth,
-		Port:           info.Port,
-		Home:           f.Home,
-		Mode:           mode,
-		TunnelURL:      tunnelURL,
-		MCPURL:         tunnelURL + "/mcp",
-		APIURL:         tunnelURL + "/api/v1",
-		APIKey:         apiKey,
-		StartedAt:      time.Now().UTC().Format(time.RFC3339),
+		Version:           version,
+		Runtime:           "go",
+		ServerPID:         info.PID,
+		TunnelPID:         tunnelPID,
+		WorkerPID:         workerPID,
+		KeepaliveMode:     "off",
+		BackgroundMode:    bgMethod,
+		SessionName:       sessName,
+		PublicHealth:      publicHealth,
+		Port:              info.Port,
+		Home:              f.Home,
+		Mode:              mode,
+		TunnelURL:         tunnelURL,
+		UIURL:             tunnelURL + "/",
+		UIPasswordChanged: false,
+		Permissions: &permissionsState{
+			ReadOnly: f.ReadOnly,
+			NoShell:  f.NoShell,
+			NoSudo:   f.NoSudo,
+			NoRoot:   f.NoRoot,
+		},
+		MCPURL:    tunnelURL + "/mcp",
+		APIURL:    tunnelURL + "/api/v1",
+		APIKey:    apiKey,
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := writeState(st); err != nil {
 		killPID(tunnelPID)
@@ -1923,11 +2993,13 @@ func runStart(f flags) error {
 		return err
 	}
 	if f.BgChild {
-		writeBgStatus(bgStatus{Status: "running", PID: os.Getpid(), Method: bgMethod})
+		writeBgStatus(bgStatus{Status: "running", PID: os.Getpid(), Method: bgMethod, UIPassword: uiPassword})
 		runKeepaliveLoop(info.Port, true)
 		return nil
 	}
-	printBanner(st)
+	display := st
+	display.UIPassword = uiPassword
+	printBanner(display)
 	if f.Keepalive {
 		fmt.Println("[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.")
 		runKeepaliveLoop(info.Port, false)
@@ -2186,7 +3258,7 @@ func runUpdate() error {
 		"tmp=$(mktemp) || exit 1",
 		`trap 'rm -f "$tmp"' EXIT`,
 		"if command -v curl >/dev/null 2>&1; then",
-		`  curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"`,
+		`  curl -4 -fsSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp" || curl -fsSL --show-error --connect-timeout 10 --max-time 60 "$1" -o "$tmp"`,
 		"elif command -v wget >/dev/null 2>&1; then",
 		`  wget -qO "$tmp" "$1"`,
 		"else",
@@ -2246,6 +3318,8 @@ Options:
                           with --background.)
   --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
                           blocks arbitrary shell commands (shell_exec).
+  --no-sudo               Blocks sudo, su, doas, pkexec, and visudo in shell_exec.
+  --no-root               Blocks system paths and root-level commands in shell_exec.
   --read-only             Inspect-only mode. Allows host info, logs, processes,
                           cron list, and file list/search/read. Blocks edits,
                           deletes, cPanel changes, and shell commands.
@@ -2290,6 +3364,11 @@ Tip: Closing your terminal without stopping fik?
 			}
 		}
 		fmt.Printf("[fik] Running (mode: %s, root: %s)\n", st.Mode, st.Home)
+		uiURL := st.UIURL
+		if uiURL == "" {
+			uiURL = st.TunnelURL + "/"
+		}
+		fmt.Printf("      Web UI:  %s\n", uiURL)
 		fmt.Printf("      MCP URL: %s\n", st.MCPURL)
 		fmt.Printf("      API URL: %s\n", st.APIURL)
 		fmt.Printf("      Tunnel:  %s\n", tStatus)
