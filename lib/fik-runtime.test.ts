@@ -41,7 +41,7 @@ async function runRuntimeSuite(label: 'node' | 'py', cmd: string, args: string[]
 
   const key = `fik_${'b'.repeat(36)}`;
   const env = { ...process.env, HOME: home, FIK_API_KEY: key };
-  const child = spawn(cmd, [...args, 'serve', '--port', String(port), '--home', root], {
+  const child = spawn(cmd, [...args, 'serve', '--port', String(port), '--home', root, '--allow-write', '--allow-root'], {
     env,
     stdio: 'ignore',
     detached: false,
@@ -160,7 +160,7 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
   const key = `fik_${'c'.repeat(36)}`;
   const initialPw = '482910';
   const env = { ...process.env, HOME: home, FIK_API_KEY: key, FIK_UI_PASSWORD: initialPw };
-  const child = spawn(cmd, [...args, 'serve', '--port', String(port), '--home', root], {
+  const child = spawn(cmd, [...args, 'serve', '--port', String(port), '--home', root, '--allow-write', '--allow-sudo', '--allow-root'], {
     env,
     stdio: 'ignore',
     detached: false,
@@ -200,18 +200,26 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
     assert.equal((await req('GET', '/ui/api/state')).status, 401);
     assert.equal((await req('GET', '/ui/api/logs')).status, 401);
 
-    // Rate limit after 5 failed logins (using a distinct spoofed IP header so valid login below uses 127.0.0.1)
-    for (let i = 0; i < 5; i++) {
-      const fail = await req('POST', '/ui/api/login', { password: 'wrong' }, { 'X-Forwarded-For': '203.0.113.9' });
-      assert.equal(fail.status, 401);
+    // Agent API key must NEVER access /ui/api/* or log in as password
+    for (const [m, p, b] of [
+      ['POST', '/ui/api/login', { password: key }],
+      ['GET', '/ui/api/state', undefined],
+      ['GET', '/ui/api/logs', undefined],
+      ['POST', '/ui/api/permissions', { readOnly: false }],
+      ['POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'agent-hijack-password' }],
+      ['POST', '/ui/api/keepalive', { mode: 'ping' }],
+    ] as const) {
+      const rBearer = await req(m, p, b, { Authorization: `Bearer ${key}` });
+      assert.equal(rBearer.status, 403, `${label} Bearer API key allowed on ${m} ${p}: ${rBearer.status}`);
+      const rAlt = await req(m, p, b, { 'X-Api-Key': key });
+      assert.equal(rAlt.status, 403, `${label} X-Api-Key allowed on ${m} ${p}: ${rAlt.status}`);
     }
-    const limited = await req('POST', '/ui/api/login', { password: initialPw }, { 'X-Forwarded-For': '203.0.113.9' });
-    assert.equal(limited.status, 429);
-    assert.ok(limited.headers.get('retry-after'));
+    assert.equal((await req('POST', '/ui/api/login', { password: key })).status, 401);
 
-    // Valid login sets cookie and returns CSRF token
+    // Valid login with startup code sets cookie, CSRF, and mustChangePassword=true
     const login = await req('POST', '/ui/api/login', { password: initialPw });
     assert.equal(login.status, 200);
+    assert.equal(login.json?.mustChangePassword, true);
     const setCookie = login.headers.get('set-cookie') || '';
     assert.match(setCookie, /fik_ui=[0-9a-f]+/i);
     assert.match(setCookie, /HttpOnly/i);
@@ -220,18 +228,30 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
     let csrf = String(login.json?.csrf || '');
     assert.ok(csrf.length > 0);
 
-    // CSRF required on authenticated POST
-    assert.equal((await req('POST', '/ui/api/permissions', { noSudo: true }, { Cookie: cookie })).status, 403);
+    // Even WITH a valid session cookie, presenting agent API key must return 403
+    assert.equal((await req('POST', '/ui/api/permissions', { readOnly: false }, { Cookie: cookie, 'X-FIK-CSRF': csrf, Authorization: `Bearer ${key}` })).status, 403);
+    assert.equal((await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'agent-hijack-password' }, { Cookie: cookie, 'X-FIK-CSRF': csrf, 'X-Api-Key': key })).status, 403);
 
-    // Password change validation + rotation
-    const shortPw = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: '123' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    // Forced password change gate blocks controls and logs until changed
+    assert.equal((await req('GET', '/ui/api/state', undefined, { Cookie: cookie })).status, 200);
+    assert.equal((await req('GET', '/ui/api/logs', undefined, { Cookie: cookie })).status, 403);
+    assert.equal((await req('POST', '/ui/api/permissions', { noSudo: true }, { Cookie: cookie, 'X-FIK-CSRF': csrf })).status, 403);
+    assert.equal((await req('POST', '/ui/api/keepalive', { mode: 'ping' }, { Cookie: cookie, 'X-FIK-CSRF': csrf })).status, 403);
+
+    // CSRF required on authenticated POST
+    assert.equal((await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'custom-password-1' }, { Cookie: cookie })).status, 403);
+
+    // Password policy enforces minimum 12 characters
+    const shortPw = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: '12345678901' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
     assert.equal(shortPw.status, 400);
     const changed = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'custom-password-1' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
     assert.equal(changed.status, 200);
+    assert.equal(changed.json?.mustChangePassword, false);
     csrf = String(changed.json?.csrf || '');
     assert.equal((await req('POST', '/ui/api/login', { password: initialPw })).status, 401);
     const relogin = await req('POST', '/ui/api/login', { password: 'custom-password-1' });
     assert.equal(relogin.status, 200);
+    assert.equal(relogin.json?.mustChangePassword, false);
     const activeCookie = (relogin.headers.get('set-cookie') || '').split(';')[0];
     csrf = String(relogin.json?.csrf || '');
 
@@ -264,9 +284,13 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
     assert.equal((await req('POST', '/api/v1/fs/write', { path: 'x.txt', content: 'hi' }, apiHdrs)).status, 400);
     assert.equal((await req('POST', '/api/v1/shell/exec', { command: 'echo ok' }, apiHdrs)).status, 400);
 
-    // Keepalive ping on / off
+    // Keepalive ping on / off must never extend expiresAt
+    const stateBefore = await req('GET', '/ui/api/state', undefined, { Cookie: activeCookie });
+    const expBefore = String(stateBefore.json?.expiresAt || '');
+    assert.ok(expBefore.length > 0, `${label} missing expiresAt in /ui/api/state`);
     const pingOn = await req('POST', '/ui/api/keepalive', { mode: 'ping' }, uiHdrs);
     assert.equal(pingOn.status, 200);
+    assert.equal(String(pingOn.json?.expiresAt || ''), expBefore, `${label} keepalive changed expiresAt`);
     const ka = pingOn.json?.keepalive as { mode?: string; pingCount?: number; lastPingAt?: string };
     assert.equal(ka?.mode, 'ping');
     assert.ok((ka?.pingCount || 0) >= 1, `${label} expected pingCount >= 1`);
@@ -297,12 +321,213 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
   }
 }
 
-test('fik.mjs Web UI enforces auth, rate limit, CSRF, live permissions, keepalive, and audit logs', async () => {
+test('fik.mjs Web UI enforces API-key isolation, forced 12-char password change, CSRF, live permissions, keepalive, and audit logs', async () => {
   await runWebUiSuite('node', process.execPath, ['fik.mjs'], 19143);
 });
 
-test('fik.py Web UI enforces auth, rate limit, CSRF, live permissions, keepalive, and audit logs', async () => {
+test('fik.py Web UI enforces API-key isolation, forced 12-char password change, CSRF, live permissions, keepalive, and audit logs', async () => {
   await runWebUiSuite('py', 'python3', ['fik.py'], 19144);
+});
+
+async function runLockoutAndExpirySuite(label: 'node' | 'py', cmd: string, args: string[], portBase: number) {
+  const mkServer = async (port: number, extraEnv: Record<string, string> = {}) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), `fik-sec-${label}-`));
+    const home = path.join(base, 'home');
+    const root = path.join(base, 'root');
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(root, { recursive: true });
+    const key = `fik_${'d'.repeat(36)}`;
+    const pw = '135790';
+    const child = spawn(cmd, [...args, 'serve', '--port', String(port), '--home', root], {
+      env: { ...process.env, HOME: home, FIK_API_KEY: key, FIK_UI_PASSWORD: pw, ...extraEnv },
+      stdio: 'ignore',
+      detached: false,
+    });
+    await waitHealth(port);
+    return { base, home, root, key, pw, child };
+  };
+  const cleanup = async (s: { base: string; child: ReturnType<typeof spawn> }) => {
+    try { s.child.kill('SIGTERM'); } catch { /* already exited */ }
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(s.base, { recursive: true, force: true });
+  };
+  const req = async (port: number, method: string, p: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+      method,
+      headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json: Record<string, unknown> | null = null;
+    try { json = JSON.parse(text) as Record<string, unknown>; } catch { json = null; }
+    return { status: res.status, text, json, headers: res.headers };
+  };
+
+  // 1) IP-independent global lockout on /ui/api/login
+  const s1 = await mkServer(portBase);
+  try {
+    for (let i = 0; i < 4; i++) {
+      const r = await req(portBase, 'POST', '/ui/api/login', { password: 'wrong' }, {
+        'X-Forwarded-For': `198.51.100.${i + 1}`,
+        'CF-Connecting-IP': `203.0.113.${i + 1}`,
+      });
+      assert.equal(r.status, 401, `${label} login fail ${i + 1}`);
+    }
+    const fifth = await req(portBase, 'POST', '/ui/api/login', { password: 'wrong' }, {
+      'X-Forwarded-For': '198.51.100.99',
+      'CF-Connecting-IP': '203.0.113.99',
+    });
+    assert.equal(fifth.status, 429, `${label} 5th login fail across different IPs must lock`);
+    assert.ok(fifth.headers.get('retry-after'));
+    const blockedValid = await req(portBase, 'POST', '/ui/api/login', { password: s1.pw }, {
+      'X-Forwarded-For': '192.0.2.77',
+      'CF-Connecting-IP': '192.0.2.78',
+    });
+    assert.equal(blockedValid.status, 429, `${label} lockout must persist regardless of IP header`);
+  } finally {
+    await cleanup(s1);
+  }
+
+  // 2) Wrong currentPassword on /ui/api/password counts toward global lockout
+  const s2 = await mkServer(portBase + 1);
+  try {
+    const login = await req(portBase + 1, 'POST', '/ui/api/login', { password: s2.pw });
+    assert.equal(login.status, 200);
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const csrf = String(login.json?.csrf || '');
+    for (let i = 0; i < 4; i++) {
+      const r = await req(portBase + 1, 'POST', '/ui/api/password', { currentPassword: 'wrong', newPassword: 'valid-long-password-1' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+      assert.equal(r.status, 401, `${label} wrong currentPassword attempt ${i + 1}`);
+    }
+    const fifth = await req(portBase + 1, 'POST', '/ui/api/password', { currentPassword: 'wrong', newPassword: 'valid-long-password-1' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    assert.equal(fifth.status, 429, `${label} 5th wrong currentPassword must trigger global lockout`);
+    const loginAfter = await req(portBase + 1, 'POST', '/ui/api/login', { password: s2.pw });
+    assert.equal(loginAfter.status, 429, `${label} login must share global lockout counter`);
+  } finally {
+    await cleanup(s2);
+  }
+
+  // 3) Startup code expires after TTL
+  const s3 = await mkServer(portBase + 2, { FIK_STARTUP_CODE_TTL_SEC: '1' });
+  try {
+    await new Promise((r) => setTimeout(r, 1250));
+    const expired = await req(portBase + 2, 'POST', '/ui/api/login', { password: s3.pw });
+    assert.equal(expired.status, 401, `${label} expired startup code must be rejected`);
+    assert.match(expired.text, /expired/i);
+  } finally {
+    await cleanup(s3);
+  }
+
+  // 4) Max session lifetime expires even when keepalive ping is active
+  const s4 = await mkServer(portBase + 3, { FIK_MAX_LIFETIME_SEC: '2' });
+  try {
+    const login = await req(portBase + 3, 'POST', '/ui/api/login', { password: s4.pw });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const csrf = String(login.json?.csrf || '');
+    await req(portBase + 3, 'POST', '/ui/api/password', { currentPassword: s4.pw, newPassword: 'valid-long-password-2' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    await req(portBase + 3, 'POST', '/ui/api/keepalive', { mode: 'ping' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    await new Promise((r) => setTimeout(r, 2400));
+    let expiredOk = false;
+    try {
+      const after = await fetch(`http://127.0.0.1:${portBase + 3}/health`);
+      expiredOk = after.status === 410;
+    } catch {
+      expiredOk = true; // Server closed and exited on deadline
+    }
+    assert.equal(expiredOk, true, `${label} server must return 410 or exit after max lifetime`);
+  } finally {
+    await cleanup(s4);
+  }
+}
+
+test('fik.mjs enforces IP-independent lockout, currentPassword lockout, startup expiry, and max lifetime', async () => {
+  await runLockoutAndExpirySuite('node', process.execPath, ['fik.mjs'], 19150);
+});
+
+test('fik.py enforces IP-independent lockout, currentPassword lockout, startup expiry, and max lifetime', async () => {
+  await runLockoutAndExpirySuite('py', 'python3', ['fik.py'], 19155);
+});
+
+async function runRootDefaultsAndDropSuite(label: 'node' | 'py', cmd: string, args: string[], portBase: number) {
+  if (typeof process.geteuid !== 'function' || process.geteuid() !== 0) {
+    return;
+  }
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), `fik-root-${label}-`));
+  const home = path.join(base, 'home');
+  const root = path.join(base, 'root');
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(root, { recursive: true, mode: 0o755 });
+  fs.chmodSync(base, 0o755);
+  fs.chmodSync(root, 0o755);
+  fs.writeFileSync(path.join(root, 'root_only.txt'), 'ROOT_SECRET', { mode: 0o600 });
+  fs.chmodSync(path.join(root, 'root_only.txt'), 0o600);
+  fs.writeFileSync(path.join(root, 'public.txt'), 'WORLD_OK', { mode: 0o644 });
+  fs.chmodSync(path.join(root, 'public.txt'), 0o644);
+
+  const key = `fik_${'e'.repeat(36)}`;
+  const env = { ...process.env, HOME: home, FIK_API_KEY: key, FIK_UI_PASSWORD: '246810' };
+  const apiReq = async (port: number, method: string, p: string, body?: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+      method,
+      headers: { Authorization: `Bearer ${key}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json: Record<string, unknown> | null = null;
+    try { json = JSON.parse(text) as Record<string, unknown>; } catch { json = null; }
+    return { status: res.status, text, json };
+  };
+
+  // 1) Default startup as root => readOnly=true, noSudo=true, noRoot=true
+  const cDef = spawn(cmd, [...args, 'serve', '--port', String(portBase), '--home', root], { env, stdio: 'ignore', detached: false });
+  try {
+    await waitHealth(portBase);
+    const info = await apiReq(portBase, 'GET', '/api/v1/host/info');
+    assert.equal(info.status, 200);
+    assert.equal(info.json?.mode, 'read-only', `${label} default as root must be read-only`);
+    assert.equal((await apiReq(portBase, 'POST', '/api/v1/fs/write', { path: 'x.txt', content: 'no' })).status, 400);
+    assert.equal((await apiReq(portBase, 'POST', '/api/v1/shell/exec', { command: 'id' })).status, 400);
+  } finally {
+    try { cDef.kill('SIGTERM'); } catch { /* already exited */ }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  // 2) With --allow-write --allow-sudo (keeping default noRoot=true), OS privileges drop to nobody (65534)
+  const cDrop = spawn(cmd, [...args, 'serve', '--port', String(portBase + 1), '--home', root, '--allow-write', '--allow-sudo'], { env, stdio: 'ignore', detached: false });
+  try {
+    await waitHealth(portBase + 1);
+    const idRes = await apiReq(portBase + 1, 'POST', '/api/v1/shell/exec', { command: 'id -u' });
+    assert.equal(idRes.status, 200);
+    assert.equal(String(idRes.json?.stdout || '').trim(), '65534', `${label} shell_exec must run as nobody (65534)`);
+
+    const envRes = await apiReq(portBase + 1, 'POST', '/api/v1/shell/exec', { command: 'env' });
+    assert.equal(envRes.status, 200);
+    assert.equal(String(envRes.json?.stdout || '').includes('FIK_API_KEY'), false, `${label} child env leaked FIK_API_KEY`);
+    assert.equal(String(envRes.json?.stdout || '').includes('FIK_UI_PASSWORD'), false, `${label} child env leaked FIK_UI_PASSWORD`);
+
+    const shadow = await apiReq(portBase + 1, 'POST', '/api/v1/shell/exec', { command: 'cat /etc/shadow' });
+    assert.ok(shadow.status === 400 || shadow.json?.ok === false, `${label} nobody must not read /etc/shadow`);
+
+    assert.equal((await apiReq(portBase + 1, 'GET', '/api/v1/fs/read?path=root_only.txt')).status, 400, `${label} fs_read must fail on 0600 root file`);
+    const pub = await apiReq(portBase + 1, 'GET', '/api/v1/fs/read?path=public.txt');
+    assert.equal(pub.status, 200, `${label} fs_read must succeed on 0644 file`);
+    assert.equal(pub.json?.content, 'WORLD_OK');
+    assert.equal((await apiReq(portBase + 1, 'POST', '/api/v1/fs/write', { path: 'nope.txt', content: 'x' })).status, 400, `${label} fs_write into root-owned 0755 dir must fail`);
+    assert.equal((await apiReq(portBase + 1, 'DELETE', '/api/v1/fs/delete', { path: 'public.txt' })).status, 400, `${label} fs_delete in root-owned 0755 dir must fail`);
+    assert.equal((await apiReq(portBase + 1, 'GET', '/api/v1/logs/tail?path=fik')).status, 400, `${label} log_tail shortcut fik must be blocked under root+noRoot`);
+  } finally {
+    try { cDrop.kill('SIGTERM'); } catch { /* already exited */ }
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
+test('fik.mjs defaults safe as root and drops OS privileges to nobody for commands and files', async () => {
+  await runRootDefaultsAndDropSuite('node', process.execPath, ['fik.mjs'], 19160);
+});
+
+test('fik.py defaults safe as root and drops OS privileges to nobody for commands and files', async () => {
+  await runRootDefaultsAndDropSuite('py', 'python3', ['fik.py'], 19163);
 });
 
 test('fik.mjs and fik.py start --no-tunnel never persist plaintext uiPassword in state.json', () => {

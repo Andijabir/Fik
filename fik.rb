@@ -38,12 +38,172 @@ MAX_SHELL_OUTPUT = 128 * 1024
 MAX_SEARCH_FILES = 2000
 MAX_ACTIVITY_LOGS = 200
 UI_SESSION_TTL_SEC = 24 * 60 * 60
-UI_LOGIN_WINDOW_SEC = 60.0
-UI_LOGIN_MAX_IP_FAILS = 5
-UI_LOGIN_MAX_GLOBAL_FAILS = 10
+UI_MIN_PASSWORD_LEN = 12
+UI_STARTUP_CODE_TTL_SEC = 5 * 60
+UI_LOCKOUT_THRESHOLD = 5
+UI_LOCKOUT_RESET_WINDOW_SEC = 15 * 60
+DEFAULT_MAX_LIFETIME_MIN = 240
+MAX_LIFETIME_LIMIT_MIN = 1440
 NO_SUDO_RE = /(?:^|[;&|(\n`]\s*)(?:sudo|su|doas|pkexec|visudo)(?=\s|$|[;&|)])/i.freeze
 NO_ROOT_RE = %r{(?:^|[;&|(\n`]\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?=\s|$|[;&|)])|(?:\s|^)(?:/etc|/boot|/sbin|/proc|/sys|/dev/(?:sd|nvme|vd|hd))(?:/|\s|$)|rm\s+[^\n]*\s+/(?:\s|$|\*)}i.freeze
 SKIP_SEARCH_DIRS = %w[node_modules .git .hg .svn].freeze
+
+def running_as_root?
+  Process.respond_to?(:euid) && Process.euid == 0
+rescue StandardError
+  false
+end
+
+def resolve_unprivileged_ids
+  if File.exist?('/etc/passwd')
+    File.foreach('/etc/passwd') do |line|
+      parts = line.chomp.split(':')
+      next unless parts[0] == 'nobody' && parts.length >= 6
+
+      uid = Integer(parts[2], exception: false)
+      gid = Integer(parts[3], exception: false)
+      if uid && uid.positive? && gid && gid.positive?
+        return { user: 'nobody', uid: uid, gid: gid, home: parts[5].to_s.empty? ? '/nonexistent' : parts[5] }
+      end
+    end
+  end
+  { user: 'nobody', uid: 65_534, gid: 65_534, home: '/nonexistent' }
+rescue StandardError
+  { user: 'nobody', uid: 65_534, gid: 65_534, home: '/nonexistent' }
+end
+
+def get_drop_ids_if_needed(config)
+  (running_as_root? && config[:no_root]) ? resolve_unprivileged_ids : nil
+end
+
+def build_safe_child_env(config, drop)
+  path_val = ENV['PATH'].to_s.empty? ? '/usr/local/bin:/usr/bin:/bin' : ENV['PATH'].to_s
+  if drop
+    return {
+      'PATH' => path_val,
+      'HOME' => drop[:home],
+      'USER' => drop[:user],
+      'LOGNAME' => drop[:user],
+      'LANG' => ENV['LANG'].to_s.empty? ? 'C.UTF-8' : ENV['LANG'].to_s
+    }
+  end
+  env = ENV.to_h.merge('HOME' => config[:home])
+  env.delete('FIK_API_KEY')
+  env.delete('FIK_UI_PASSWORD')
+  env
+end
+
+def parse_max_lifetime_sec(flags)
+  env_sec = Float(ENV['FIK_MAX_LIFETIME_SEC'].to_s, exception: false)
+  if env_sec && env_sec.finite? && env_sec.positive? && env_sec <= MAX_LIFETIME_LIMIT_MIN * 60
+    return env_sec
+  end
+
+  mins = (flags && flags[:max_lifetime_min] ? flags[:max_lifetime_min].to_i : DEFAULT_MAX_LIFETIME_MIN)
+  mins = [[mins, 1].max, MAX_LIFETIME_LIMIT_MIN].min
+  mins * 60
+end
+
+def parse_startup_code_ttl_sec
+  env_sec = Float(ENV['FIK_STARTUP_CODE_TTL_SEC'].to_s, exception: false)
+  return env_sec if env_sec && env_sec.finite? && env_sec.positive? && env_sec <= 3600
+
+  UI_STARTUP_CODE_TTL_SEC
+end
+
+def drop_process_privileges!(drop)
+  begin
+    Process.groups = []
+  rescue NotImplementedError, Errno::EPERM
+    nil
+  end
+  Process::Sys.setgid(drop[:gid])
+  Process::Sys.setuid(drop[:uid])
+end
+
+def run_fs_op_as_dropped(_config)
+  drop = resolve_unprivileged_ids
+  rd, wr = IO.pipe
+  pid = Process.fork do
+    rd.close
+    payload = begin
+      drop_process_privileges!(drop)
+      { ok: true, result: yield }
+    rescue StandardError => e
+      { ok: false, error: e.message }
+    end
+    wr.write(JSON.generate(payload))
+    wr.close
+    exit!(0)
+  end
+  wr.close
+  raw = rd.read
+  rd.close
+  Process.wait(pid)
+  parsed = begin
+    JSON.parse(raw)
+  rescue StandardError
+    nil
+  end
+  raise 'Dropped-privilege worker returned invalid output.' unless parsed.is_a?(Hash)
+  raise(parsed['error'] || 'Operation denied under dropped privileges (noRoot).') unless parsed['ok']
+
+  parsed['result']
+end
+
+def capture_with_drop(config, argv, chdir = nil, timeout_sec = nil)
+  drop = get_drop_ids_if_needed(config)
+  env = build_safe_child_env(config, drop)
+  out_r, out_w = IO.pipe
+  err_r, err_w = IO.pipe
+  pid = Process.fork do
+    out_r.close
+    err_r.close
+    $stdin.reopen('/dev/null', 'r')
+    $stdout.reopen(out_w)
+    $stderr.reopen(err_w)
+    out_w.close
+    err_w.close
+    Dir.chdir(chdir) if chdir
+    drop_process_privileges!(drop) if drop
+    exec(env, *argv, unsetenv_others: true)
+  rescue StandardError => e
+    warn e.message
+    exit!(127)
+  end
+  out_w.close
+  err_w.close
+  stdout = +''
+  stderr = +''
+  t_out = Thread.new { stdout << out_r.read.to_s }
+  t_err = Thread.new { stderr << err_r.read.to_s }
+  timed_out = false
+  status = nil
+  begin
+    if timeout_sec
+      Timeout.timeout(timeout_sec) { _, status = Process.wait2(pid) }
+    else
+      _, status = Process.wait2(pid)
+    end
+  rescue Timeout::Error
+    timed_out = true
+    begin
+      Process.kill('KILL', pid)
+    rescue Errno::ESRCH, Errno::EPERM
+      nil
+    end
+    begin
+      _, status = Process.wait2(pid)
+    rescue Errno::ECHILD
+      nil
+    end
+  end
+  t_out.join(1)
+  t_err.join(1)
+  out_r.close unless out_r.closed?
+  err_r.close unless err_r.closed?
+  [stdout, stderr, status, timed_out]
+end
 
 def ensure_dirs
   FileUtils.mkdir_p(FIK_DIR, mode: 0o700)
@@ -193,25 +353,43 @@ def get_ui_session(req, runtime)
   end
 end
 
-def check_login_rate_limit(runtime, ip)
+def check_global_lockout(runtime)
   now = Time.now.to_f
   runtime[:mutex].synchronize do
-    runtime[:global_login_fails].select! { |t| now - t < UI_LOGIN_WINDOW_SEC }
-    return 60 if runtime[:global_login_fails].length >= UI_LOGIN_MAX_GLOBAL_FAILS
-
-    list = (runtime[:ip_login_fails][ip] || []).select { |t| now - t < UI_LOGIN_WINDOW_SEC }
-    runtime[:ip_login_fails][ip] = list
-    return 60 if list.length >= UI_LOGIN_MAX_IP_FAILS
+    if runtime[:lock_until].positive? && now < runtime[:lock_until]
+      return [(runtime[:lock_until] - now).ceil, 1].max
+    end
+    if runtime[:last_fail_at].positive? && (now - runtime[:last_fail_at]) > UI_LOCKOUT_RESET_WINDOW_SEC
+      runtime[:fail_count] = 0
+      runtime[:lock_until] = 0.0
+    end
   end
   0
 end
 
-def record_login_failure(runtime, ip)
+def record_global_auth_failure(runtime)
   now = Time.now.to_f
   runtime[:mutex].synchronize do
-    runtime[:global_login_fails] << now
-    runtime[:ip_login_fails][ip] ||= []
-    runtime[:ip_login_fails][ip] << now
+    if runtime[:last_fail_at].positive? && (now - runtime[:last_fail_at]) > UI_LOCKOUT_RESET_WINDOW_SEC && now >= runtime[:lock_until]
+      runtime[:fail_count] = 0
+    end
+    runtime[:fail_count] += 1
+    runtime[:last_fail_at] = now
+    if runtime[:fail_count] >= 15
+      runtime[:lock_until] = now + 900.0
+    elsif runtime[:fail_count] >= 10
+      runtime[:lock_until] = now + 300.0
+    elsif runtime[:fail_count] >= UI_LOCKOUT_THRESHOLD
+      runtime[:lock_until] = now + 60.0
+    end
+  end
+end
+
+def reset_global_auth_failures(runtime)
+  runtime[:mutex].synchronize do
+    runtime[:fail_count] = 0
+    runtime[:lock_until] = 0.0
+    runtime[:last_fail_at] = 0.0
   end
 end
 
@@ -347,7 +525,11 @@ def run_host_info(config)
   }
 end
 
-def run_fs_list(config, rel_path = '.')
+def run_fs_list(config, rel_path = '.', dropped = false)
+  if !dropped && get_drop_ids_if_needed(config)
+    return run_fs_op_as_dropped(config) { run_fs_list(config, rel_path, true) }
+  end
+
   real_root, target = resolve_confined_path(config[:home], rel_path)
   raise 'Target path is not a directory.' unless File.directory?(target)
 
@@ -362,8 +544,11 @@ def run_fs_list(config, rel_path = '.')
   { path: relative_to(real_root, target), entries: entries }
 end
 
-def run_fs_read(config, rel_path)
+def run_fs_read(config, rel_path, dropped = false)
   raise 'Missing required "path" string.' unless rel_path.is_a?(String) && !rel_path.strip.empty?
+  if !dropped && get_drop_ids_if_needed(config)
+    return run_fs_op_as_dropped(config) { run_fs_read(config, rel_path, true) }
+  end
 
   real_root, target = resolve_confined_path(config[:home], rel_path)
   raise 'Target path is not a regular file.' unless File.file?(target)
@@ -373,11 +558,14 @@ def run_fs_read(config, rel_path)
   { path: relative_to(real_root, target), size: size, content: File.read(target, encoding: 'UTF-8') }
 end
 
-def run_fs_write(config, rel_path, content)
+def run_fs_write(config, rel_path, content, dropped = false)
   raise 'Server is running in --read-only mode.' if config[:read_only]
   raise 'Missing required "path" string.' unless rel_path.is_a?(String) && !rel_path.strip.empty?
   raise 'Missing required "content" string.' unless content.is_a?(String)
   raise 'Content exceeds 1 MB write limit.' if content.bytesize > MAX_BODY_BYTES
+  if !dropped && get_drop_ids_if_needed(config)
+    return run_fs_op_as_dropped(config) { run_fs_write(config, rel_path, content, true) }
+  end
 
   real_root, target = resolve_confined_path(config[:home], rel_path)
   FileUtils.mkdir_p(File.dirname(target))
@@ -385,8 +573,11 @@ def run_fs_write(config, rel_path, content)
   { ok: true, path: relative_to(real_root, target), bytesWritten: content.bytesize }
 end
 
-def run_fs_search(config, query, rel_path = '.', search_content = false, max_results = 50)
+def run_fs_search(config, query, rel_path = '.', search_content = false, max_results = 50, dropped = false)
   raise 'Missing required "query" string.' unless query.is_a?(String) && !query.strip.empty?
+  if !dropped && get_drop_ids_if_needed(config)
+    return run_fs_op_as_dropped(config) { run_fs_search(config, query, rel_path, search_content, max_results, true) }
+  end
 
   needle = query.downcase
   limit = [[max_results.to_i, 1].max, 200].min
@@ -450,11 +641,14 @@ def run_fs_search(config, query, rel_path = '.', search_content = false, max_res
   { query: query, path: relative_to(real_root, target), contentSearch: search_content == true, matches: matches, scanned: scanned, truncated: truncated }
 end
 
-def run_fs_patch(config, rel_path, search, replace, replace_all = false)
+def run_fs_patch(config, rel_path, search, replace, replace_all = false, dropped = false)
   raise 'Server is running in --read-only mode.' if config[:read_only]
   raise 'Missing required "path" string.' unless rel_path.is_a?(String) && !rel_path.strip.empty?
   raise 'Missing required non-empty "search" string.' unless search.is_a?(String) && !search.empty?
   raise 'Missing required "replace" string.' unless replace.is_a?(String)
+  if !dropped && get_drop_ids_if_needed(config)
+    return run_fs_op_as_dropped(config) { run_fs_patch(config, rel_path, search, replace, replace_all, true) }
+  end
 
   real_root, target = resolve_confined_path(config[:home], rel_path)
   raise 'Target path is not a regular file.' unless File.file?(target)
@@ -472,16 +666,24 @@ def run_fs_patch(config, rel_path, search, replace, replace_all = false)
   { ok: true, path: relative_to(real_root, target), replacements: replace_all ? count : 1 }
 end
 
-def run_log_tail(config, source_path = 'tunnel', lines = 50)
+def run_log_tail(config, source_path = 'tunnel', lines = 50, dropped = false)
   count = [[lines.to_i, 1].max, 500].min
   count = 50 if lines.nil? || lines.to_s.strip.empty?
   shortcuts = { 'fik' => LOG_FILE, 'tunnel' => TUNNEL_LOG_FILE, 'server' => SERVER_LOG_FILE }
   key = source_path.is_a?(String) && !source_path.strip.empty? ? source_path.strip : 'tunnel'
   if shortcuts.key?(key)
+    if get_drop_ids_if_needed(config)
+      raise 'Internal fik log shortcuts are blocked when running as root with noRoot enabled.'
+    end
+
     target = shortcuts[key]
     label = key
     return { source: label, lines: count, exists: false, content: '' } unless File.exist?(target)
   else
+    if !dropped && get_drop_ids_if_needed(config)
+      return run_fs_op_as_dropped(config) { run_log_tail(config, key, count, true) }
+    end
+
     real_root, target = resolve_confined_path(config[:home], key)
     label = relative_to(real_root, target)
     raise 'Target path is not a regular file.' unless File.file?(target)
@@ -496,11 +698,12 @@ def run_log_tail(config, source_path = 'tunnel', lines = 50)
   { source: label, lines: count, exists: true, content: all_lines.last(count).join("\n") }
 end
 
-def run_proc_list
-  user = ENV['USER'].to_s
-  user = Etc.getpwuid(Process.uid).name if user.empty? && defined?(Etc)
+def run_proc_list(config)
+  drop = get_drop_ids_if_needed(config)
+  user = drop ? drop[:user] : ENV['USER'].to_s
+  user = Etc.getpwuid(Process.uid).name if !drop && user.empty? && defined?(Etc)
   argv = user.empty? ? ['ps', '-o', 'pid=,pcpu=,pmem=,args='] : ['ps', '-u', user, '-o', 'pid=,pcpu=,pmem=,args=']
-  stdout, = Open3.capture2(*argv)
+  stdout, = capture_with_drop(config, argv, nil, 5)
   processes = stdout.lines.map(&:strip).reject(&:empty?).first(200).map do |line|
     if (m = line.match(/\A(\d+)\s+(\S+)\s+(\S+)\s+(.*)\z/))
       { pid: m[1].to_i, cpu: m[2], mem: m[3], command: m[4][0, 300] }
@@ -513,11 +716,11 @@ rescue StandardError
   { user: 'current', count: 0, processes: [] }
 end
 
-def run_cron_list
+def run_cron_list(config)
   return { entries: [], note: 'crontab command is not available on this host.' } unless which('crontab')
 
-  stdout, stderr, status = Open3.capture3('crontab', '-l')
-  unless status.success?
+  stdout, stderr, status, = capture_with_drop(config, ['crontab', '-l'], nil, 5)
+  unless status&.success?
     return { entries: [], note: 'No crontab configured for this user.' } if stderr.match?(/no crontab/i)
 
     raise(stderr.strip.empty? ? 'crontab failed' : stderr.strip)
@@ -525,9 +728,12 @@ def run_cron_list
   { entries: stdout.lines.map(&:rstrip).reject { |l| l.strip.empty? }, note: nil }
 end
 
-def run_fs_delete(config, rel_path, recursive = false)
+def run_fs_delete(config, rel_path, recursive = false, dropped = false)
   raise 'Server is running in --read-only mode.' if config[:read_only]
   raise 'Missing required "path" string.' unless rel_path.is_a?(String) && !rel_path.strip.empty?
+  if !dropped && get_drop_ids_if_needed(config)
+    return run_fs_op_as_dropped(config) { run_fs_delete(config, rel_path, recursive, true) }
+  end
 
   real_root, target = resolve_confined_path(config[:home], rel_path)
   raise 'Refusing to delete the configured host root directory.' if target == real_root
@@ -555,13 +761,13 @@ def run_cpanel_uapi(config, module_name, func_name, args_obj = {})
       argv << "#{k}=#{v}"
     end
   end
-  stdout, stderr, status = Open3.capture3(*argv, chdir: config[:home])
+  stdout, stderr, status, = capture_with_drop(config, argv, config[:home], 20)
   parsed = begin
     JSON.parse(stdout)
   rescue StandardError
     stdout[0, MAX_SHELL_OUTPUT]
   end
-  res = { ok: status.success?, result: parsed }
+  res = { ok: status&.success? == true, result: parsed }
   res[:stderr] = stderr.strip[0, MAX_SHELL_OUTPUT] unless stderr.strip.empty?
   res
 end
@@ -576,18 +782,7 @@ def run_shell_exec(config, command, rel_cwd = '.', timeout_ms = 30_000)
 
   _, cwd = resolve_confined_path(config[:home], rel_cwd || '.')
   clamped_sec = [[timeout_ms.to_i, 1000].max, 60_000].min / 1000.0
-  env = ENV.to_h.merge('HOME' => config[:home])
-  stdout = ''
-  stderr = ''
-  status = nil
-  timed_out = false
-  begin
-    Timeout.timeout(clamped_sec) do
-      stdout, stderr, status = Open3.capture3(env, '/bin/sh', '-c', command, chdir: cwd)
-    end
-  rescue Timeout::Error
-    timed_out = true
-  end
+  stdout, stderr, status, timed_out = capture_with_drop(config, ['/bin/sh', '-c', command], cwd, clamped_sec)
   {
     ok: !timed_out && status&.success? == true,
     exitCode: status&.exitstatus,
@@ -602,8 +797,8 @@ def execute_tool(config, name, args)
   case name
   when 'host_info' then run_host_info(config)
   when 'log_tail' then run_log_tail(config, args['path'] || 'tunnel', args['lines'] || 50)
-  when 'proc_list' then run_proc_list
-  when 'cron_list' then run_cron_list
+  when 'proc_list' then run_proc_list(config)
+  when 'cron_list' then run_cron_list(config)
   when 'fs_list' then run_fs_list(config, args['path'] || '.')
   when 'fs_search' then run_fs_search(config, args['query'], args['path'] || '.', args['content'] == true, args['maxResults'] || 50)
   when 'fs_read' then run_fs_read(config, args['path'])
@@ -906,11 +1101,11 @@ def launch_background(flags)
   ensure_dirs
   puts '[fik] Stopped previous session.' if stop_existing_session
   method = detect_background_method
-  child_args = [RbConfig.ruby, File.expand_path(__FILE__), 'start', '--bg-child', '--port', flags[:port].to_s, '--home', flags[:home]]
-  child_args << '--read-only' if flags[:read_only]
+  child_args = [RbConfig.ruby, File.expand_path(__FILE__), 'start', '--bg-child', '--port', flags[:port].to_s, '--home', flags[:home], '--max-lifetime', flags[:max_lifetime_min].to_s]
+  child_args << (flags[:read_only] ? '--read-only' : '--allow-write')
   child_args << '--no-shell' if flags[:no_shell]
-  child_args << '--no-sudo' if flags[:no_sudo]
-  child_args << '--no-root' if flags[:no_root]
+  child_args << (flags[:no_sudo] ? '--no-sudo' : '--allow-sudo')
+  child_args << (flags[:no_root] ? '--no-root' : '--allow-root')
   child_args << '--no-tunnel' if flags[:no_tunnel]
 
   File.open(BG_LOG_FILE, 'w') { |f| f.chmod(0o600) }
@@ -987,12 +1182,13 @@ def print_banner(state)
   puts 'fik is live. Paste this into your AI agent to install the MCP:'
   puts border
   puts "Web UI:   #{state['uiUrl'] || "#{state['tunnelUrl']}/"}"
-  puts "Password: #{state['uiPassword']}  (change it in the Web UI, min 6 chars)" if state['uiPassword']
+  puts "Password: #{state['uiPassword']}  (expires in 5m; must change on first login, min 12 chars)" if state['uiPassword']
   puts "MCP URL:  #{state['mcpUrl']}"
   puts "API URL:  #{state['apiUrl']}"
   puts "API Key:  #{state['apiKey']}"
   puts "Header:   Authorization: Bearer #{state['apiKey']}"
   puts "Mode:     #{state['mode']}  |  Root: #{state['home']}"
+  puts "Expires:  #{state['expiresAt']}  (max session lifetime)" if state['expiresAt']
   if state['backgroundMode']
     sess = state['sessionName'] ? ": #{state['sessionName']}" : ''
     puts "Session:  background (#{state['backgroundMode']}#{sess}) — safe to close terminal"
@@ -1094,11 +1290,11 @@ def render_web_ui_html
 <div class="wrap">
   <div id="login-view" class="card login-box">
     <h1>fik Control Panel</h1>
-    <p class="muted">Enter the 6-digit password printed in your terminal when fik started (or your updated password).</p>
+    <p class="muted">Enter the temporary 6-digit startup code printed in your terminal (expires after 5 minutes) or your custom password.</p>
     <form id="login-form" style="margin-top:14px">
       <div class="field">
         <label for="login-pass">Password</label>
-        <input id="login-pass" type="password" autocomplete="current-password" placeholder="6-digit password" required />
+        <input id="login-pass" type="password" autocomplete="current-password" placeholder="Startup code or password" required />
       </div>
       <button class="primary" type="submit" style="width:100%">Unlock</button>
       <div id="login-msg" class="msg err"></div>
@@ -1117,46 +1313,47 @@ def render_web_ui_html
       </div>
     </div>
 
-    <div id="pw-warn" class="warn hidden">You are still using the temporary 6-digit startup password. Change it below to a custom password (minimum 6 characters).</div>
+    <div id="pw-warn" class="warn hidden">Password change required before accessing controls or logs. Choose a password of at least 12 characters.</div>
 
     <div class="grid">
-      <div class="card">
+      <div id="perm-card" class="card">
         <h2>Agent Permissions</h2>
         <p class="muted">Applied immediately to incoming MCP and REST API requests.</p>
         <div style="margin-top:8px">
           <label class="row"><span><span class="row-title">Read-only</span><span class="row-sub">Block file edits, deletes, cPanel changes, and shell</span></span><input id="perm-readOnly" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No shell</span><span class="row-sub">Disable shell_exec completely</span></span><input id="perm-noShell" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No sudo</span><span class="row-sub">Block sudo, su, doas, pkexec, and visudo</span></span><input id="perm-noSudo" type="checkbox" /></label>
-          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Block system paths and root-level commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Drop OS privileges to nobody when running as root and block root paths/commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
         </div>
         <div id="perm-msg" class="msg"></div>
       </div>
 
       <div class="card">
-        <h2>Keepalive / Background</h2>
-        <p class="muted">Choose how to keep the local service active between commands.</p>
-        <div class="btns" style="margin-top:12px" id="ka-buttons">
-          <button type="button" data-ka="off">Off</button>
-          <button type="button" data-ka="ping">Ping (60s)</button>
-          <button type="button" data-ka="tmux">tmux</button>
-          <button type="button" data-ka="screen">screen</button>
-          <button type="button" data-ka="nohup">nohup</button>
+        <div id="ka-section">
+          <h2>Keepalive / Background</h2>
+          <p class="muted">Keeps the service active until the maximum session lifetime expires.</p>
+          <div class="btns" style="margin-top:12px" id="ka-buttons">
+            <button type="button" data-ka="off">Off</button>
+            <button type="button" data-ka="ping">Ping (60s)</button>
+            <button type="button" data-ka="tmux">tmux</button>
+            <button type="button" data-ka="screen">screen</button>
+            <button type="button" data-ka="nohup">nohup</button>
+          </div>
+          <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
+          <div id="ka-msg" class="msg"></div>
+          <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         </div>
-        <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
-        <div id="ka-msg" class="msg"></div>
-
-        <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         <h2>Change Password</h2>
         <form id="pw-form">
           <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required /></div>
-          <div class="field"><label for="pw-new">New password (min 6 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="6" required /></div>
+          <div class="field"><label for="pw-new">New password (min 12 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="12" required /></div>
           <button class="primary" type="submit">Update password</button>
           <div id="pw-msg" class="msg"></div>
         </form>
       </div>
     </div>
 
-    <div class="card">
+    <div id="logs-card" class="card">
       <div class="top" style="margin-bottom:10px">
         <div>
           <h2 style="margin:0">Incoming Requests &amp; Commands</h2>
@@ -1212,11 +1409,18 @@ def render_web_ui_html
 
   function showApp(state) {
     csrf = state.csrf || csrf;
+    const mustChange = !!state.mustChangePassword;
     $('login-view').classList.add('hidden');
     $('app-view').classList.remove('hidden');
     $('title').textContent = 'fik v' + state.version + ' — ' + state.mode;
-    $('meta').textContent = 'Root: ' + state.home + '  |  MCP: ' + (state.mcpUrl || '/mcp');
-    $('pw-warn').classList.toggle('hidden', !!state.passwordChanged);
+    const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
+    if (state.privilegesDropped) metaParts.push('OS privileges: nobody');
+    if (state.expiresAt) metaParts.push('Session expires: ' + state.expiresAt);
+    $('meta').textContent = metaParts.join('  |  ');
+    $('pw-warn').classList.toggle('hidden', !mustChange);
+    $('perm-card').classList.toggle('hidden', mustChange);
+    $('ka-section').classList.toggle('hidden', mustChange);
+    $('logs-card').classList.toggle('hidden', mustChange);
     for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
       $('perm-' + k).checked = !!state.permissions[k];
     }
@@ -1234,9 +1438,13 @@ def render_web_ui_html
     if (ka.pid) parts.push('Worker PID: ' + ka.pid);
     if (ka.lastPingAt) parts.push('Last ping: ' + ka.lastPingAt);
     if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push('Pings: ' + ka.pingCount);
+    if (typeof state.remainingSec === 'number') parts.push('Session left: ' + Math.max(0, Math.floor(state.remainingSec / 60)) + 'm');
     $('ka-status').textContent = parts.join('  |  ');
-    if (!timer && $('auto-refresh').checked) {
+    if (!mustChange && !timer && $('auto-refresh').checked) {
       timer = setInterval(() => { loadLogs(); }, 3000);
+    } else if (mustChange && timer) {
+      clearInterval(timer);
+      timer = null;
     }
   }
 
@@ -1302,7 +1510,7 @@ def render_web_ui_html
     $('login-pass').value = '';
     csrf = r.data.csrf || '';
     await loadState();
-    await loadLogs();
+    if (!r.data.mustChangePassword) await loadLogs();
   });
 
   $('logout-btn').addEventListener('click', async () => {
@@ -1348,14 +1556,15 @@ def render_web_ui_html
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
-    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
+    if (nw.length < 12) { setMsg('pw-msg', 'New password must be at least 12 characters.', true); return; }
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';
     $('pw-new').value = '';
     csrf = r.data.csrf || csrf;
     setMsg('pw-msg', 'Password updated.', false);
-    await loadState();
+    const ok = await loadState();
+    if (ok) await loadLogs();
   });
 
   loadState().then((ok) => { if (ok) loadLogs(); });
@@ -1485,10 +1694,14 @@ def apply_keepalive_mode(runtime, port, mode)
   end
 end
 
-def build_ui_state_payload(config, runtime, csrf)
+def build_ui_state_payload(config, runtime, csrf, must_change_password = false)
   st = read_state
   avail = detect_keepalive_tools
+  now = Time.now.to_f
+  is_root = running_as_root?
   runtime[:mutex].synchronize do
+    exp = runtime[:session_expires_at]
+    remaining_sec = exp ? [(exp - now).floor, 0].max : nil
     {
       ok: true,
       version: VERSION,
@@ -1499,7 +1712,14 @@ def build_ui_state_payload(config, runtime, csrf)
         noSudo: config[:no_sudo] == true,
         noRoot: config[:no_root] == true
       },
+      runningAsRoot: is_root,
+      privilegesDropped: is_root && config[:no_root] == true,
       passwordChanged: runtime[:password_changed] == true,
+      mustChangePassword: must_change_password == true,
+      minPasswordLength: UI_MIN_PASSWORD_LEN,
+      startupCodeExpiresAt: (!runtime[:password_changed] && runtime[:startup_code_expires_at].positive?) ? Time.at(runtime[:startup_code_expires_at]).utc.strftime('%Y-%m-%dT%H:%M:%S.%3NZ') : nil,
+      expiresAt: exp ? Time.at(exp).utc.strftime('%Y-%m-%dT%H:%M:%S.%3NZ') : nil,
+      remainingSec: remaining_sec,
       keepalive: {
         mode: runtime[:ka_mode],
         pid: runtime[:ka_pid],
@@ -1525,7 +1745,26 @@ end
 
 def parse_args(argv)
   command = 'start'
-  flags = { read_only: false, no_shell: false, no_sudo: false, no_root: false, no_tunnel: false, keepalive: false, background: false, bg_child: false, show_key: false, port: 0, home: Dir.home, key: '', log_target: 'audit', log_lines: 50 }
+  flags = {
+    read_only: running_as_root?,
+    no_shell: false,
+    no_sudo: true,
+    no_root: true,
+    explicit_read_only: false,
+    explicit_no_sudo: false,
+    explicit_no_root: false,
+    max_lifetime_min: DEFAULT_MAX_LIFETIME_MIN,
+    no_tunnel: false,
+    keepalive: false,
+    background: false,
+    bg_child: false,
+    show_key: false,
+    port: 0,
+    home: Dir.home,
+    key: '',
+    log_target: 'audit',
+    log_lines: 50
+  }
   i = 0
   while i < argv.length
     tok = argv[i]
@@ -1533,10 +1772,28 @@ def parse_args(argv)
     when 'start', 'stop', 'status', 'restart', 'doctor', 'logs', 'update', 'uninstall', 'help', 'serve', 'version' then command = tok
     when 'audit', 'server', 'tunnel', 'bg', 'fik'
       flags[:log_target] = tok if command == 'logs'
-    when '--read-only' then flags[:read_only] = true
+    when '--read-only'
+      flags[:read_only] = true
+      flags[:explicit_read_only] = true
+    when '--allow-write'
+      flags[:read_only] = false unless flags[:explicit_read_only]
     when '--no-shell' then flags[:no_shell] = true
-    when '--no-sudo' then flags[:no_sudo] = true
-    when '--no-root' then flags[:no_root] = true
+    when '--no-sudo'
+      flags[:no_sudo] = true
+      flags[:explicit_no_sudo] = true
+    when '--allow-sudo'
+      flags[:no_sudo] = false unless flags[:explicit_no_sudo]
+    when '--no-root'
+      flags[:no_root] = true
+      flags[:explicit_no_root] = true
+    when '--allow-root'
+      flags[:no_root] = false unless flags[:explicit_no_root]
+    when '--max-lifetime'
+      i += 1
+      m = Integer(argv[i])
+      raise "Invalid --max-lifetime value. Use 1-#{MAX_LIFETIME_LIMIT_MIN} minutes." if m < 1 || m > MAX_LIFETIME_LIMIT_MIN
+
+      flags[:max_lifetime_min] = m
     when '--no-tunnel' then flags[:no_tunnel] = true
     when '--keepalive' then flags[:keepalive] = true
     when '--background', '--bg' then flags[:background] = true
@@ -1575,14 +1832,20 @@ def run_serve(flags)
 
   ui_password = ENV['FIK_UI_PASSWORD'].to_s.empty? ? generate_ui_password : ENV['FIK_UI_PASSWORD'].to_s
   salt = SecureRandom.hex(16)
+  now_init = Time.now.to_f
+  max_lifetime_sec = parse_max_lifetime_sec(flags)
   runtime = {
     mutex: Mutex.new,
     ui_salt: salt,
     ui_pass_hash: hash_ui_password(salt, ui_password),
     password_changed: false,
+    startup_code_expires_at: now_init + parse_startup_code_ttl_sec,
+    session_started_at: now_init,
+    session_expires_at: now_init + max_lifetime_sec,
     ui_sessions: {},
-    global_login_fails: [],
-    ip_login_fails: {},
+    fail_count: 0,
+    lock_until: 0.0,
+    last_fail_at: 0.0,
     activity: [],
     ka_mode: 'off',
     ka_stop: true,
@@ -1609,6 +1872,10 @@ def run_serve(flags)
     remote = req.peeraddr&.[](3).to_s
     ip = !cf_ip.empty? ? cf_ip : (!xff.empty? ? xff : remote)
     begin
+      if runtime[:session_expires_at] && Time.now.to_f >= runtime[:session_expires_at]
+        send_json(res, 410, { error: 'Session expired (maximum lifetime reached). Run start fik for a new session.' })
+        next
+      end
       if req.path == '/health' && req.request_method == 'GET'
         send_json(res, 200, { ok: true, service: 'fik' })
         next
@@ -1618,33 +1885,52 @@ def run_serve(flags)
         next
       end
       if req.path.start_with?('/ui/api/')
+        if verify_bearer(req, config[:api_key])
+          send_json(res, 403, { error: 'Agent API key cannot access Web UI controls or change password.' })
+          next
+        end
         begin
           if req.path == '/ui/api/login' && req.request_method == 'POST'
-            retry_after = check_login_rate_limit(runtime, ip)
+            retry_after = check_global_lockout(runtime)
             if retry_after.positive?
               res['Retry-After'] = retry_after.to_s
-              send_json(res, 429, { error: 'Too many failed attempts. Try again in 60 seconds.' })
+              send_json(res, 429, { error: "Too many failed attempts. Locked for #{retry_after} seconds." })
               next
             end
             body = read_json_body(req)
+            expired_startup = runtime[:mutex].synchronize do
+              !runtime[:password_changed] && runtime[:startup_code_expires_at].positive? && Time.now.to_f > runtime[:startup_code_expires_at]
+            end
+            if expired_startup
+              send_json(res, 401, { error: 'Startup password expired. Run start fik again to generate a new code.' })
+              next
+            end
             unless verify_ui_password(runtime, body['password'])
-              record_login_failure(runtime, ip)
+              record_global_auth_failure(runtime)
+              lock_wait = check_global_lockout(runtime)
+              if lock_wait.positive?
+                res['Retry-After'] = lock_wait.to_s
+                send_json(res, 429, { error: "Too many failed attempts. Locked for #{lock_wait} seconds." })
+                next
+              end
               send_json(res, 401, { error: 'Invalid password.' })
               next
             end
+            reset_global_auth_failures(runtime)
             token = nil
             csrf = nil
             pw_changed = false
+            must_change = false
             runtime[:mutex].synchronize do
-              runtime[:ip_login_fails].delete(ip)
               token = SecureRandom.hex(32)
               csrf = SecureRandom.hex(24)
-              runtime[:ui_sessions][token] = { csrf: csrf, expires_at: Time.now.to_f + UI_SESSION_TTL_SEC }
               pw_changed = runtime[:password_changed] == true
+              must_change = !pw_changed
+              runtime[:ui_sessions][token] = { csrf: csrf, must_change_password: must_change, expires_at: Time.now.to_f + UI_SESSION_TTL_SEC }
             end
             secure = https_request?(req) ? '; Secure' : ''
             res['Set-Cookie'] = "fik_ui=#{token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400#{secure}"
-            send_json(res, 200, { ok: true, csrf: csrf, passwordChanged: pw_changed })
+            send_json(res, 200, { ok: true, csrf: csrf, passwordChanged: pw_changed, mustChangePassword: must_change })
             next
           end
 
@@ -1663,14 +1949,67 @@ def run_serve(flags)
             end
           end
 
-          case [req.request_method, req.path]
-          when ['POST', '/ui/api/logout']
+          if [req.request_method, req.path] == ['POST', '/ui/api/logout']
             runtime[:mutex].synchronize { runtime[:ui_sessions].delete(sess_token) }
             secure = https_request?(req) ? '; Secure' : ''
             res['Set-Cookie'] = "fik_ui=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0#{secure}"
             send_json(res, 200, { ok: true })
-          when ['GET', '/ui/api/state']
-            send_json(res, 200, build_ui_state_payload(config, runtime, sess[:csrf]))
+            next
+          end
+          if [req.request_method, req.path] == ['GET', '/ui/api/state']
+            send_json(res, 200, build_ui_state_payload(config, runtime, sess[:csrf], sess[:must_change_password] == true))
+            next
+          end
+          if [req.request_method, req.path] == ['POST', '/ui/api/password']
+            retry_after = check_global_lockout(runtime)
+            if retry_after.positive?
+              res['Retry-After'] = retry_after.to_s
+              send_json(res, 429, { error: "Too many failed attempts. Locked for #{retry_after} seconds." })
+              next
+            end
+            body = read_json_body(req)
+            unless verify_ui_password(runtime, body['currentPassword'])
+              record_global_auth_failure(runtime)
+              lock_wait = check_global_lockout(runtime)
+              if lock_wait.positive?
+                res['Retry-After'] = lock_wait.to_s
+                send_json(res, 429, { error: "Too many failed attempts. Locked for #{lock_wait} seconds." })
+                next
+              end
+              send_json(res, 401, { error: 'Current password is incorrect.' })
+              next
+            end
+            next_pw = body['newPassword'].is_a?(String) ? body['newPassword'] : ''
+            if next_pw.length < UI_MIN_PASSWORD_LEN || next_pw.length > 128
+              send_json(res, 400, { error: "New password must be #{UI_MIN_PASSWORD_LEN}-128 characters." })
+              next
+            end
+            reset_global_auth_failures(runtime)
+            new_csrf = SecureRandom.hex(24)
+            runtime[:mutex].synchronize do
+              new_salt = SecureRandom.hex(16)
+              runtime[:ui_salt] = new_salt
+              runtime[:ui_pass_hash] = hash_ui_password(new_salt, next_pw)
+              runtime[:password_changed] = true
+              runtime[:startup_code_expires_at] = 0.0
+              runtime[:ui_sessions].clear
+              runtime[:ui_sessions][sess_token] = { csrf: new_csrf, must_change_password: false, expires_at: Time.now.to_f + UI_SESSION_TTL_SEC }
+            end
+            st = read_state
+            if st
+              st['uiPasswordChanged'] = true
+              write_state(st)
+            end
+            send_json(res, 200, { ok: true, csrf: new_csrf, mustChangePassword: false })
+            next
+          end
+
+          if sess[:must_change_password]
+            send_json(res, 403, { error: 'Password change required before accessing controls or logs.' })
+            next
+          end
+
+          case [req.request_method, req.path]
           when ['GET', '/ui/api/logs']
             raw_limit = (req.query['limit'] || '100').to_i
             raw_limit = 100 if raw_limit <= 0
@@ -1696,37 +2035,11 @@ def run_serve(flags)
                 write_state(st)
               end
             end
-            send_json(res, 200, build_ui_state_payload(config, runtime, sess[:csrf]))
-          when ['POST', '/ui/api/password']
-            body = read_json_body(req)
-            unless verify_ui_password(runtime, body['currentPassword'])
-              send_json(res, 401, { error: 'Current password is incorrect.' })
-              next
-            end
-            next_pw = body['newPassword'].is_a?(String) ? body['newPassword'] : ''
-            if next_pw.length < 6 || next_pw.length > 128
-              send_json(res, 400, { error: 'New password must be 6-128 characters.' })
-              next
-            end
-            new_csrf = SecureRandom.hex(24)
-            runtime[:mutex].synchronize do
-              new_salt = SecureRandom.hex(16)
-              runtime[:ui_salt] = new_salt
-              runtime[:ui_pass_hash] = hash_ui_password(new_salt, next_pw)
-              runtime[:password_changed] = true
-              runtime[:ui_sessions].clear
-              runtime[:ui_sessions][sess_token] = { csrf: new_csrf, expires_at: Time.now.to_f + UI_SESSION_TTL_SEC }
-            end
-            st = read_state
-            if st
-              st['uiPasswordChanged'] = true
-              write_state(st)
-            end
-            send_json(res, 200, { ok: true, csrf: new_csrf })
+            send_json(res, 200, build_ui_state_payload(config, runtime, sess[:csrf], false))
           when ['POST', '/ui/api/keepalive']
             body = read_json_body(req)
             apply_keepalive_mode(runtime, runtime[:port], (body['mode'] || 'off').to_s)
-            send_json(res, 200, build_ui_state_payload(config, runtime, sess[:csrf]))
+            send_json(res, 200, build_ui_state_payload(config, runtime, sess[:csrf], false))
           else
             send_json(res, 404, { error: 'Not found.' })
           end
@@ -1771,8 +2084,8 @@ def run_serve(flags)
       when ['GET', '/api/v1/logs/tail']
         cmd_summary = summarize_command_detail(req.path, { 'path' => req.query['path'] || 'tunnel' })
         send_json(res, 200, run_log_tail(config, req.query['path'] || 'tunnel', req.query['lines'] || 50))
-      when ['GET', '/api/v1/proc/list'] then send_json(res, 200, run_proc_list)
-      when ['GET', '/api/v1/cron/list'] then send_json(res, 200, run_cron_list)
+      when ['GET', '/api/v1/proc/list'] then send_json(res, 200, run_proc_list(config))
+      when ['GET', '/api/v1/cron/list'] then send_json(res, 200, run_cron_list(config))
       when ['GET', '/api/v1/fs/list']
         cmd_summary = summarize_command_detail(req.path, { 'path' => req.query['path'] || '.' })
         send_json(res, 200, run_fs_list(config, req.query['path'] || '.'))
@@ -1833,11 +2146,24 @@ def run_serve(flags)
   end
   actual_port = server.config[:Port]
   runtime[:port] = actual_port
-  $stdout.puts JSON.generate(ready: true, port: actual_port, pid: Process.pid, keyHash: sha256_hex(api_key))
+  expires_iso = Time.at(runtime[:session_expires_at]).utc.strftime('%Y-%m-%dT%H:%M:%S.%3NZ')
+  shutdown = lambda do |reason|
+    stop_keepalive_worker(runtime)
+    append_audit_log(410, 0, 'SYS', '/', reason, '127.0.0.1') if reason && !reason.empty?
+    st = read_state
+    kill_pid(st['tunnelPid']) if st && st['tunnelPid'] && st['serverPid'] == Process.pid
+    server.shutdown
+  end
+  Thread.new do
+    sleep max_lifetime_sec
+    shutdown.call('max-session-lifetime-expired')
+    exit!(0)
+  end
+  $stdout.puts JSON.generate(ready: true, port: actual_port, pid: Process.pid, keyHash: sha256_hex(api_key), expiresAt: expires_iso)
   $stdout.flush
   trap('HUP', 'IGNORE')
-  trap('TERM') { stop_keepalive_worker(runtime); server.shutdown }
-  trap('INT') { stop_keepalive_worker(runtime); server.shutdown }
+  trap('TERM') { shutdown.call('') }
+  trap('INT') { shutdown.call('') }
   server.start
 end
 
@@ -1855,11 +2181,11 @@ def run_start(flags)
   ui_password = generate_ui_password
   expected_key_hash = sha256_hex(api_key)
   mode = current_mode_label(flags)
-  args = [RbConfig.ruby, File.expand_path(__FILE__), 'serve', '--port', flags[:port].to_s, '--home', flags[:home]]
-  args << '--read-only' if flags[:read_only]
+  args = [RbConfig.ruby, File.expand_path(__FILE__), 'serve', '--port', flags[:port].to_s, '--home', flags[:home], '--max-lifetime', flags[:max_lifetime_min].to_s]
+  args << (flags[:read_only] ? '--read-only' : '--allow-write')
   args << '--no-shell' if flags[:no_shell]
-  args << '--no-sudo' if flags[:no_sudo]
-  args << '--no-root' if flags[:no_root]
+  args << (flags[:no_sudo] ? '--no-sudo' : '--allow-sudo')
+  args << (flags[:no_root] ? '--no-root' : '--allow-root')
 
   File.open(SERVER_LOG_FILE, 'w') { |f| f.chmod(0o600) }
   server_pid = spawn({ 'FIK_API_KEY' => api_key, 'FIK_UI_PASSWORD' => ui_password }, *args, in: '/dev/null', out: [SERVER_LOG_FILE, 'w'], err: [LOG_FILE, 'a'], pgroup: true)
@@ -1952,36 +2278,43 @@ def run_start(flags)
       'noSudo' => flags[:no_sudo] == true,
       'noRoot' => flags[:no_root] == true
     },
-    'startedAt' => Time.now.utc.iso8601
+    'startedAt' => Time.now.utc.iso8601,
+    'expiresAt' => info['expiresAt'] || Time.at(Time.now.to_f + parse_max_lifetime_sec(flags)).utc.strftime('%Y-%m-%dT%H:%M:%S.%3NZ'),
+    'maxLifetimeSec' => parse_max_lifetime_sec(flags).to_i
   }
   persisted = state.dup
   persisted.delete('uiPassword')
   write_state(persisted)
+  expires_at_ts = Time.parse(state['expiresAt']).to_f
   if flags[:bg_child]
     write_bg_status(status: 'running', pid: Process.pid, method: bg_method, uiPassword: ui_password)
-    run_keepalive_loop(info['port'], true)
+    run_keepalive_loop(info['port'], true, expires_at_ts)
     return
   end
   print_banner(state)
   $stdout.flush
   if flags[:keepalive]
-    puts '[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.'
+    puts '[fik] Keepalive active (silent ping every 60s, stops at max session lifetime). Press Ctrl+C to return to shell.'
     $stdout.flush
-    run_keepalive_loop(info['port'], false)
+    run_keepalive_loop(info['port'], false, expires_at_ts)
   end
 end
 
-def run_keepalive_loop(port, silent = false)
+def run_keepalive_loop(port, silent = false, expires_at_ts = 0.0)
   stopped = false
   trap('HUP', 'IGNORE') if silent
   trap('INT') { stopped = true }
   trap('TERM') { stopped = true }
   until stopped
+    return if expires_at_ts.positive? && Time.now.to_f >= expires_at_ts
+
     60.times do
-      return if stopped
+      return if stopped || (expires_at_ts.positive? && Time.now.to_f >= expires_at_ts)
 
       sleep 1
     end
+    return if expires_at_ts.positive? && Time.now.to_f >= expires_at_ts
+
     begin
       Net::HTTP.get_response(URI("http://127.0.0.1:#{port}/health"))
     rescue StandardError
@@ -2174,11 +2507,14 @@ def print_help
                               with --background.)
       --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
                               blocks arbitrary shell commands (shell_exec).
-      --no-sudo               Blocks sudo, su, doas, pkexec, and visudo in shell_exec.
-      --no-root               Blocks system paths and root-level commands in shell_exec.
-      --read-only             Inspect-only mode. Allows host info, logs, processes,
-                              cron list, and file list/search/read. Blocks edits,
-                              deletes, cPanel changes, and shell commands.
+      --no-sudo               Block sudo, su, doas, pkexec, and visudo (default: on).
+      --allow-sudo            Explicitly disable --no-sudo at startup.
+      --no-root               Drop OS privileges to nobody when running as root and
+                              block system paths/commands (default: on).
+      --allow-root            Explicitly disable --no-root at startup.
+      --read-only             Inspect-only mode (default when running as root).
+      --allow-write           Explicitly disable default --read-only when running as root.
+      --max-lifetime <mins>   Maximum session lifetime in minutes (1-1440, default 240).
       --port <number>         Bind local server to a fixed port on 127.0.0.1
                               (defaults to an auto-assigned free port).
       --home <dir>            Confine file tools to <dir> (default: $HOME).
@@ -2220,6 +2556,7 @@ begin
       puts "      Session: background (#{state['backgroundMode']}#{sess})"
     end
     puts "      Started: #{state['startedAt']}"
+    puts "      Expires: #{state['expiresAt']}" if state['expiresAt']
     puts(flags[:show_key] ? "      API Key: #{state['apiKey']}" : '      API Key: (hidden — pass --show-key to display)')
   else
     begin

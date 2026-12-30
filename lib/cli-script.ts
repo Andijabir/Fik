@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, execFile } from 'node:child_process';
+import { spawn, spawnSync, execFile } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -36,12 +36,220 @@ const MAX_SHELL_OUTPUT = 128 * 1024;
 const MAX_SEARCH_FILES = 2000;
 const MAX_ACTIVITY_LOGS = 200;
 const UI_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-const UI_LOGIN_WINDOW_MS = 60 * 1000;
-const UI_LOGIN_MAX_IP_FAILS = 5;
-const UI_LOGIN_MAX_GLOBAL_FAILS = 10;
+const UI_MIN_PASSWORD_LEN = 12;
+const UI_STARTUP_CODE_TTL_MS = 5 * 60 * 1000;
+const UI_LOCKOUT_THRESHOLD = 5;
+const UI_LOCKOUT_RESET_WINDOW_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_LIFETIME_MIN = 240;
+const MAX_LIFETIME_LIMIT_MIN = 1440;
 const NO_SUDO_RE = /(?:^|[;&|(\\n\\\`]\\s*)(?:sudo|su|doas|pkexec|visudo)(?=\\s|$|[;&|)])/i;
 const NO_ROOT_RE = /(?:^|[;&|(\\n\\\`]\\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\\.[a-z0-9]+)?|fdisk)(?=\\s|$|[;&|)])|(?:\\s|^)(?:\\/etc|\\/boot|\\/sbin|\\/proc|\\/sys|\\/dev\\/(?:sd|nvme|vd|hd))(?:\\/|\\s|$)|rm\\s+[^\\n]*\\s+\\/(?:\\s|$|\\*)/i;
 const SKIP_SEARCH_DIRS = new Set(['node_modules', '.git', '.hg', '.svn']);
+
+function isRunningAsRoot() {
+  return typeof process.geteuid === 'function' && process.geteuid() === 0;
+}
+
+function resolveUnprivilegedIds() {
+  try {
+    const passwd = fs.readFileSync('/etc/passwd', 'utf8');
+    for (const line of passwd.split(/\\r?\\n/)) {
+      const parts = line.split(':');
+      if (parts[0] === 'nobody' && parts.length >= 6) {
+        const uid = Number(parts[2]);
+        const gid = Number(parts[3]);
+        if (Number.isInteger(uid) && uid > 0 && Number.isInteger(gid) && gid > 0) {
+          return { user: 'nobody', uid, gid, home: parts[5] || '/nonexistent' };
+        }
+      }
+    }
+  } catch {
+    // Fall back to standard nobody numeric IDs
+  }
+  return { user: 'nobody', uid: 65534, gid: 65534, home: '/nonexistent' };
+}
+
+function buildSafeChildEnv(config, drop) {
+  const pathVal = process.env.PATH || '/usr/local/bin:/usr/bin:/bin';
+  if (drop) {
+    return {
+      PATH: pathVal,
+      HOME: drop.home,
+      USER: drop.user,
+      LOGNAME: drop.user,
+      LANG: process.env.LANG || 'C.UTF-8',
+    };
+  }
+  const env = { ...process.env, HOME: config.home };
+  delete env.FIK_API_KEY;
+  delete env.FIK_UI_PASSWORD;
+  return env;
+}
+
+function getDropIdsIfNeeded(config) {
+  return isRunningAsRoot() && config.noRoot ? resolveUnprivilegedIds() : null;
+}
+
+function parseMaxLifetimeMs(flags) {
+  const envSec = Number(process.env.FIK_MAX_LIFETIME_SEC || '');
+  if (Number.isFinite(envSec) && envSec > 0 && envSec <= MAX_LIFETIME_LIMIT_MIN * 60) {
+    return Math.floor(envSec * 1000);
+  }
+  const mins = Number(flags && flags.maxLifetimeMin) || DEFAULT_MAX_LIFETIME_MIN;
+  return Math.min(Math.max(Math.floor(mins), 1), MAX_LIFETIME_LIMIT_MIN) * 60 * 1000;
+}
+
+function parseStartupCodeTtlMs() {
+  const envSec = Number(process.env.FIK_STARTUP_CODE_TTL_SEC || '');
+  if (Number.isFinite(envSec) && envSec > 0 && envSec <= 3600) {
+    return Math.floor(envSec * 1000);
+  }
+  return UI_STARTUP_CODE_TTL_MS;
+}
+
+const FS_WORKER_CODE = [
+  "const fs = require('node:fs');",
+  "const path = require('node:path');",
+  "const req = JSON.parse(fs.readFileSync(0, 'utf8'));",
+  "const SKIP = new Set(['node_modules', '.git', '.hg', '.svn']);",
+  "function confine(rootDir, rel) {",
+  "  const realRoot = fs.realpathSync(rootDir);",
+  "  const candidate = path.resolve(realRoot, rel || '.');",
+  "  const sep = path.sep;",
+  "  if (candidate !== realRoot && !candidate.startsWith(realRoot + sep)) throw new Error('Path escapes the configured host root directory.');",
+  "  let probe = candidate;",
+  "  while (true) {",
+  "    try { fs.lstatSync(probe); break; } catch { const parent = path.dirname(probe); if (parent === probe) break; probe = parent; }",
+  "  }",
+  "  let probeExists = false; try { fs.lstatSync(probe); probeExists = true; } catch {}",
+  "  if (probeExists) {",
+  "    let realProbe;",
+  "    try { realProbe = fs.realpathSync(probe); } catch { throw new Error('Symlink target cannot be verified inside the configured host root directory.'); }",
+  "    if (realProbe !== realRoot && !realProbe.startsWith(realRoot + sep)) throw new Error('Symlink escapes the configured host root directory.');",
+  "  }",
+  "  return { realRoot, target: candidate };",
+  "}",
+  "function run() {",
+  "  const { op, home, args, limits } = req;",
+  "  if (op === 'fs_list') {",
+  "    const { realRoot, target } = confine(home, args.path || '.');",
+  "    if (!fs.statSync(target).isDirectory()) throw new Error('Target path is not a directory.');",
+  "    const entries = fs.readdirSync(target, { withFileTypes: true }).map((e) => {",
+  "      let size = 0, mtime = null;",
+  "      try { const s = fs.lstatSync(path.join(target, e.name)); size = s.size; mtime = s.mtime.toISOString(); } catch {}",
+  "      return { name: e.name, type: e.isDirectory() ? 'dir' : e.isSymbolicLink() ? 'symlink' : 'file', size, mtime };",
+  "    });",
+  "    return { path: path.relative(realRoot, target) || '.', entries };",
+  "  }",
+  "  if (op === 'fs_read') {",
+  "    const { realRoot, target } = confine(home, args.path);",
+  "    const st = fs.statSync(target);",
+  "    if (!st.isFile()) throw new Error('Target path is not a regular file.');",
+  "    if (st.size > limits.maxReadBytes) throw new Error('File exceeds read limit.');",
+  "    return { path: path.relative(realRoot, target), size: st.size, content: fs.readFileSync(target, 'utf8') };",
+  "  }",
+  "  if (op === 'fs_write') {",
+  "    const { realRoot, target } = confine(home, args.path);",
+  "    fs.mkdirSync(path.dirname(target), { recursive: true });",
+  "    fs.writeFileSync(target, args.content, 'utf8');",
+  "    return { ok: true, path: path.relative(realRoot, target), bytesWritten: Buffer.byteLength(args.content, 'utf8') };",
+  "  }",
+  "  if (op === 'fs_patch') {",
+  "    const { realRoot, target } = confine(home, args.path);",
+  "    const st = fs.statSync(target);",
+  "    if (!st.isFile()) throw new Error('Target path is not a regular file.');",
+  "    if (st.size > limits.maxBodyBytes) throw new Error('File exceeds 1 MB patch limit.');",
+  "    const orig = fs.readFileSync(target, 'utf8');",
+  "    const parts = orig.split(args.search);",
+  "    const count = parts.length - 1;",
+  "    if (count === 0) throw new Error('Search text was not found in target file.');",
+  "    if (count > 1 && !args.replaceAll) throw new Error('Search text matched multiple times.');",
+  "    const updated = args.replaceAll ? parts.join(args.replace) : orig.replace(args.search, () => args.replace);",
+  "    if (Buffer.byteLength(updated, 'utf8') > limits.maxBodyBytes) throw new Error('Patched file exceeds 1 MB size limit.');",
+  "    fs.writeFileSync(target, updated, 'utf8');",
+  "    return { ok: true, path: path.relative(realRoot, target), replacements: args.replaceAll ? count : 1 };",
+  "  }",
+  "  if (op === 'fs_delete') {",
+  "    const { realRoot, target } = confine(home, args.path);",
+  "    if (target === realRoot) throw new Error('Refusing to delete the configured host root directory.');",
+  "    fs.lstatSync(target);",
+  "    fs.rmSync(target, { recursive: Boolean(args.recursive), force: false });",
+  "    return { ok: true, deleted: path.relative(realRoot, target) };",
+  "  }",
+  "  if (op === 'fs_search') {",
+  "    const needle = String(args.query || '').toLowerCase();",
+  "    const limit = Math.min(Math.max(Number(args.maxResults) || 50, 1), 200);",
+  "    const { realRoot, target } = confine(home, args.path || '.');",
+  "    if (!fs.statSync(target).isDirectory()) throw new Error('Search target path is not a directory.');",
+  "    const matches = []; let scanned = 0; let truncated = false; const stack = [target];",
+  "    while (stack.length > 0 && matches.length < limit && scanned < limits.maxSearchFiles) {",
+  "      const dir = stack.pop(); let entries = [];",
+  "      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }",
+  "      for (const e of entries) {",
+  "        if (matches.length >= limit || scanned >= limits.maxSearchFiles) { truncated = true; break; }",
+  "        if (e.isSymbolicLink()) continue;",
+  "        const full = path.join(dir, e.name);",
+  "        if (e.isDirectory()) { if (!SKIP.has(e.name)) stack.push(full); continue; }",
+  "        if (!e.isFile()) continue;",
+  "        scanned += 1; const nameHit = e.name.toLowerCase().includes(needle); let hit = null;",
+  "        if (args.searchContent) {",
+  "          try { const st = fs.statSync(full); if (st.size <= limits.maxReadBytes) { const buf = fs.readFileSync(full); if (!buf.subarray(0, 1024).includes(0)) { const ls = buf.toString('utf8').split(/\\\\r?\\\\n/); for (let i = 0; i < ls.length; i++) { if (ls[i].toLowerCase().includes(needle)) { hit = { line: i + 1, snippet: ls[i].slice(0, 200) }; break; } } } } } catch {}",
+  "        }",
+  "        if (nameHit || hit) matches.push({ path: path.relative(realRoot, full), matchType: nameHit && hit ? 'both' : nameHit ? 'name' : 'content', ...(hit || {}) });",
+  "      }",
+  "    }",
+  "    if (stack.length > 0 && scanned >= limits.maxSearchFiles) truncated = true;",
+  "    return { query: args.query, path: path.relative(realRoot, target) || '.', contentSearch: Boolean(args.searchContent), matches, scanned, truncated };",
+  "  }",
+  "  if (op === 'log_tail') {",
+  "    const count = Math.min(Math.max(Number(args.lines) || 50, 1), 500);",
+  "    const { realRoot, target } = confine(home, args.path);",
+  "    const st = fs.statSync(target);",
+  "    if (!st.isFile()) throw new Error('Target path is not a regular file.');",
+  "    const maxChunk = 256 * 1024; const start = Math.max(0, st.size - maxChunk); const len = st.size - start;",
+  "    const buf = Buffer.alloc(len); const fd = fs.openSync(target, 'r');",
+  "    try { fs.readSync(fd, buf, 0, len, start); } finally { fs.closeSync(fd); }",
+  "    const ls = buf.toString('utf8').split(/\\\\r?\\\\n/); if (ls.length > 0 && ls[ls.length - 1] === '') ls.pop();",
+  "    return { source: path.relative(realRoot, target), lines: count, exists: true, content: ls.slice(-count).join('\\\\n') };",
+  "  }",
+  "  throw new Error('Unknown worker op: ' + op);",
+  "}",
+  "try { process.stdout.write(JSON.stringify({ ok: true, result: run() })); }",
+  "catch (e) { process.stdout.write(JSON.stringify({ ok: false, error: e && e.message ? e.message : String(e) })); }"
+].join('\\n');
+
+function runFsOpAsDropped(config, op, args) {
+  const drop = resolveUnprivilegedIds();
+  const res = spawnSync(process.execPath, ['-e', FS_WORKER_CODE], {
+    input: JSON.stringify({
+      op,
+      home: config.home,
+      args,
+      limits: {
+        maxBodyBytes: MAX_BODY_BYTES,
+        maxReadBytes: MAX_READ_BYTES,
+        maxSearchFiles: MAX_SEARCH_FILES,
+      },
+    }),
+    uid: drop.uid,
+    gid: drop.gid,
+    env: buildSafeChildEnv(config, drop),
+    encoding: 'utf8',
+    timeout: 15000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (res.error) throw new Error(\`Dropped-privilege worker failed: \${res.error.message}\`);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(res.stdout || '');
+  } catch {
+    throw new Error(\`Dropped-privilege worker returned invalid output: \${(res.stderr || '').trim().slice(0, 200)}\`);
+  }
+  if (!parsed || !parsed.ok) {
+    throw new Error((parsed && parsed.error) || 'Operation denied under dropped privileges (noRoot).');
+  }
+  return parsed.result;
+}
 
 function ensureDirs() {
   fs.mkdirSync(FIK_DIR, { recursive: true, mode: 0o700 });
@@ -141,10 +349,14 @@ function parseArgs(argv) {
   const args = argv.slice(2);
   let command = 'start';
   const flags = {
-    readOnly: false,
+    readOnly: isRunningAsRoot(),
     noShell: false,
-    noSudo: false,
-    noRoot: false,
+    noSudo: true,
+    noRoot: true,
+    explicitReadOnly: false,
+    explicitNoSudo: false,
+    explicitNoRoot: false,
+    maxLifetimeMin: DEFAULT_MAX_LIFETIME_MIN,
     noTunnel: false,
     keepalive: false,
     background: false,
@@ -169,20 +381,28 @@ function parseArgs(argv) {
       continue;
     }
     if (token === 'fik') {
-      // Support calling "fik start fik" harmlessly
       continue;
     }
-    if (token === '--read-only') flags.readOnly = true;
+    if (token === '--read-only') { flags.readOnly = true; flags.explicitReadOnly = true; }
+    else if (token === '--allow-write') { if (!flags.explicitReadOnly) flags.readOnly = false; }
     else if (token === '--no-shell') flags.noShell = true;
-    else if (token === '--no-sudo') flags.noSudo = true;
-    else if (token === '--no-root') flags.noRoot = true;
+    else if (token === '--no-sudo') { flags.noSudo = true; flags.explicitNoSudo = true; }
+    else if (token === '--allow-sudo') { if (!flags.explicitNoSudo) flags.noSudo = false; }
+    else if (token === '--no-root') { flags.noRoot = true; flags.explicitNoRoot = true; }
+    else if (token === '--allow-root') { if (!flags.explicitNoRoot) flags.noRoot = false; }
     else if (token === '--no-tunnel') flags.noTunnel = true;
     else if (token === '--keepalive') flags.keepalive = true;
     else if (token === '--background' || token === '--bg') flags.background = true;
     else if (token === '--bg-child') flags.bgChild = true;
     else if (token === '--show-key') flags.showKey = true;
     else if (token === '--daemon') flags.daemon = true;
-    else if ((token === '-n' || token === '--lines') && args[i + 1]) {
+    else if (token === '--max-lifetime' && args[i + 1]) {
+      const m = Number(args[++i]);
+      if (!Number.isInteger(m) || m < 1 || m > MAX_LIFETIME_LIMIT_MIN) {
+        throw new Error(\`Invalid --max-lifetime value. Use 1-\${MAX_LIFETIME_LIMIT_MIN} minutes.\`);
+      }
+      flags.maxLifetimeMin = m;
+    } else if ((token === '-n' || token === '--lines') && args[i + 1]) {
       const n = Number(args[++i]);
       if (!Number.isInteger(n) || n < 1 || n > 500) {
         throw new Error('Invalid --lines value. Use 1-500.');
@@ -270,22 +490,38 @@ function getUiSession(req, runtime) {
   return { token, ...sess };
 }
 
-function checkLoginRateLimit(runtime, ip) {
+function checkGlobalLockout(runtime) {
   const now = Date.now();
-  runtime.globalLoginFails = runtime.globalLoginFails.filter((t) => now - t < UI_LOGIN_WINDOW_MS);
-  if (runtime.globalLoginFails.length >= UI_LOGIN_MAX_GLOBAL_FAILS) return 60;
-  const list = (runtime.ipLoginFails.get(ip) || []).filter((t) => now - t < UI_LOGIN_WINDOW_MS);
-  runtime.ipLoginFails.set(ip, list);
-  if (list.length >= UI_LOGIN_MAX_IP_FAILS) return 60;
+  if (runtime.lockUntil && now < runtime.lockUntil) {
+    return Math.max(1, Math.ceil((runtime.lockUntil - now) / 1000));
+  }
+  if (runtime.lastFailAt && now - runtime.lastFailAt > UI_LOCKOUT_RESET_WINDOW_MS) {
+    runtime.failCount = 0;
+    runtime.lockUntil = 0;
+  }
   return 0;
 }
 
-function recordLoginFailure(runtime, ip) {
+function recordGlobalAuthFailure(runtime) {
   const now = Date.now();
-  runtime.globalLoginFails.push(now);
-  const list = runtime.ipLoginFails.get(ip) || [];
-  list.push(now);
-  runtime.ipLoginFails.set(ip, list);
+  if (runtime.lastFailAt && now - runtime.lastFailAt > UI_LOCKOUT_RESET_WINDOW_MS && now >= (runtime.lockUntil || 0)) {
+    runtime.failCount = 0;
+  }
+  runtime.failCount = (runtime.failCount || 0) + 1;
+  runtime.lastFailAt = now;
+  if (runtime.failCount >= 15) {
+    runtime.lockUntil = now + 900 * 1000;
+  } else if (runtime.failCount >= 10) {
+    runtime.lockUntil = now + 300 * 1000;
+  } else if (runtime.failCount >= UI_LOCKOUT_THRESHOLD) {
+    runtime.lockUntil = now + 60 * 1000;
+  }
+}
+
+function resetGlobalAuthFailures(runtime) {
+  runtime.failCount = 0;
+  runtime.lockUntil = 0;
+  runtime.lastFailAt = 0;
 }
 
 function currentModeLabel(config) {
@@ -580,6 +816,9 @@ async function runHostInfo(config) {
 }
 
 function runFsList(config, relPath = '.') {
+  if (getDropIdsIfNeeded(config)) {
+    return runFsOpAsDropped(config, 'fs_list', { path: relPath });
+  }
   const { realRoot, target } = resolveConfinedPath(config.home, relPath);
   const stat = fs.statSync(target);
   if (!stat.isDirectory()) {
@@ -613,6 +852,9 @@ function runFsRead(config, relPath) {
   if (typeof relPath !== 'string' || !relPath.trim()) {
     throw new Error('Missing required "path" string.');
   }
+  if (getDropIdsIfNeeded(config)) {
+    return runFsOpAsDropped(config, 'fs_read', { path: relPath });
+  }
   const { realRoot, target } = resolveConfinedPath(config.home, relPath);
   const stat = fs.statSync(target);
   if (!stat.isFile()) {
@@ -639,6 +881,9 @@ function runFsWrite(config, relPath, content) {
   if (Buffer.byteLength(content, 'utf8') > MAX_BODY_BYTES) {
     throw new Error('Content exceeds 1 MB write limit.');
   }
+  if (getDropIdsIfNeeded(config)) {
+    return runFsOpAsDropped(config, 'fs_write', { path: relPath, content });
+  }
   const { realRoot, target } = resolveConfinedPath(config.home, relPath);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content, 'utf8');
@@ -652,6 +897,9 @@ function runFsWrite(config, relPath, content) {
 function runFsSearch(config, query, relPath = '.', searchContent = false, maxResults = 50) {
   if (typeof query !== 'string' || !query.trim()) {
     throw new Error('Missing required "query" string.');
+  }
+  if (getDropIdsIfNeeded(config)) {
+    return runFsOpAsDropped(config, 'fs_search', { query, path: relPath, searchContent: Boolean(searchContent), maxResults });
   }
   const needle = query.toLowerCase();
   const limit = Math.min(Math.max(Number(maxResults) || 50, 1), 200);
@@ -745,6 +993,9 @@ function runFsPatch(config, relPath, search, replace, replaceAll = false) {
   if (typeof replace !== 'string') {
     throw new Error('Missing required "replace" string.');
   }
+  if (getDropIdsIfNeeded(config)) {
+    return runFsOpAsDropped(config, 'fs_patch', { path: relPath, search, replace, replaceAll: Boolean(replaceAll) });
+  }
   const { realRoot, target } = resolveConfinedPath(config.home, relPath);
   const stat = fs.statSync(target);
   if (!stat.isFile()) {
@@ -787,11 +1038,17 @@ function runLogTail(config, sourcePath = 'tunnel', lines = 50) {
   let label = key;
 
   if (isShortcut) {
+    if (getDropIdsIfNeeded(config)) {
+      throw new Error('Internal fik log shortcuts are blocked when running as root with noRoot enabled.');
+    }
     target = shortcuts[key];
     if (!fs.existsSync(target)) {
       return { source: label, lines: count, exists: false, content: '' };
     }
   } else {
+    if (getDropIdsIfNeeded(config)) {
+      return runFsOpAsDropped(config, 'log_tail', { path: key, lines: count });
+    }
     const resolved = resolveConfinedPath(config.home, key);
     target = resolved.target;
     label = path.relative(resolved.realRoot, target);
@@ -822,19 +1079,28 @@ function runLogTail(config, sourcePath = 'tunnel', lines = 50) {
   };
 }
 
-async function runProcList() {
-  let user = '';
-  try {
-    user = os.userInfo().username;
-  } catch {
-    user = '';
+async function runProcList(config) {
+  const drop = config ? getDropIdsIfNeeded(config) : null;
+  let user = drop ? drop.user : '';
+  if (!drop) {
+    try {
+      user = os.userInfo().username;
+    } catch {
+      user = '';
+    }
   }
-  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : '';
+  const uid = !drop && typeof process.getuid === 'function' ? String(process.getuid()) : '';
   const selector = user || uid;
   const args = selector
     ? ['-u', selector, '-o', 'pid=,pcpu=,pmem=,args=']
     : ['-o', 'pid=,pcpu=,pmem=,args='];
-  const { stdout } = await execFileAsync('ps', args, { timeout: 5000, maxBuffer: MAX_SHELL_OUTPUT });
+  const opts = { timeout: 5000, maxBuffer: MAX_SHELL_OUTPUT };
+  if (drop) {
+    opts.uid = drop.uid;
+    opts.gid = drop.gid;
+    opts.env = buildSafeChildEnv(config, drop);
+  }
+  const { stdout } = await execFileAsync('ps', args, opts);
   const processes = stdout
     .split(/\\r?\\n/)
     .map((line) => line.trim())
@@ -848,9 +1114,16 @@ async function runProcList() {
   return { user: selector || 'current', count: processes.length, processes };
 }
 
-async function runCronList() {
+async function runCronList(config) {
+  const drop = config ? getDropIdsIfNeeded(config) : null;
   try {
-    const { stdout } = await execFileAsync('crontab', ['-l'], { timeout: 5000, maxBuffer: MAX_SHELL_OUTPUT });
+    const opts = { timeout: 5000, maxBuffer: MAX_SHELL_OUTPUT };
+    if (drop) {
+      opts.uid = drop.uid;
+      opts.gid = drop.gid;
+      opts.env = buildSafeChildEnv(config, drop);
+    }
+    const { stdout } = await execFileAsync('crontab', ['-l'], opts);
     const entries = stdout
       .split(/\\r?\\n/)
       .map((line) => line.trimEnd())
@@ -872,6 +1145,9 @@ function runFsDelete(config, relPath, recursive = false) {
   if (config.readOnly) throw new Error('Server is running in --read-only mode.');
   if (typeof relPath !== 'string' || !relPath.trim()) {
     throw new Error('Missing required "path" string.');
+  }
+  if (getDropIdsIfNeeded(config)) {
+    return runFsOpAsDropped(config, 'fs_delete', { path: relPath, recursive: Boolean(recursive) });
   }
   const { realRoot, target } = resolveConfinedPath(config.home, relPath);
   if (target === realRoot) {
@@ -909,11 +1185,18 @@ async function runCpanelUapi(config, moduleName, funcName, argsObj = {}) {
     }
   }
   const uapiBin = fs.existsSync('/usr/bin/uapi') ? '/usr/bin/uapi' : 'uapi';
-  const { stdout, stderr } = await execFileAsync(uapiBin, argv, {
+  const drop = getDropIdsIfNeeded(config);
+  const opts = {
     timeout: 20000,
     maxBuffer: MAX_SHELL_OUTPUT,
     cwd: config.home,
-  });
+    env: buildSafeChildEnv(config, drop),
+  };
+  if (drop) {
+    opts.uid = drop.uid;
+    opts.gid = drop.gid;
+  }
+  const { stdout, stderr } = await execFileAsync(uapiBin, argv, opts);
   let parsed = null;
   try {
     parsed = JSON.parse(stdout);
@@ -939,16 +1222,19 @@ async function runShellExec(config, command, relCwd = '.', timeoutMs = 30000) {
   }
   const { target: cwd } = resolveConfinedPath(config.home, relCwd);
   const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 30000, 1000), 60000);
+  const drop = getDropIdsIfNeeded(config);
 
   return new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', command], {
+    const spawnOpts = {
       cwd,
       shell: false,
-      env: {
-        ...process.env,
-        HOME: config.home,
-      },
-    });
+      env: buildSafeChildEnv(config, drop),
+    };
+    if (drop) {
+      spawnOpts.uid = drop.uid;
+      spawnOpts.gid = drop.gid;
+    }
+    const child = spawn('/bin/sh', ['-c', command], spawnOpts);
     let stdout = '';
     let stderr = '';
     let truncated = false;
@@ -998,9 +1284,9 @@ async function executeTool(config, name, args = {}) {
     case 'log_tail':
       return runLogTail(config, args.path, args.lines);
     case 'proc_list':
-      return runProcList();
+      return runProcList(config);
     case 'cron_list':
-      return runCronList();
+      return runCronList(config);
     case 'fs_list':
       return runFsList(config, args.path);
     case 'fs_search':
@@ -1197,11 +1483,11 @@ function renderWebUiHtml() {
 <div class="wrap">
   <div id="login-view" class="card login-box">
     <h1>fik Control Panel</h1>
-    <p class="muted">Enter the 6-digit password printed in your terminal when fik started (or your updated password).</p>
+    <p class="muted">Enter the temporary 6-digit startup code printed in your terminal (expires after 5 minutes) or your custom password.</p>
     <form id="login-form" style="margin-top:14px">
       <div class="field">
         <label for="login-pass">Password</label>
-        <input id="login-pass" type="password" autocomplete="current-password" placeholder="6-digit password" required />
+        <input id="login-pass" type="password" autocomplete="current-password" placeholder="Startup code or password" required />
       </div>
       <button class="primary" type="submit" style="width:100%">Unlock</button>
       <div id="login-msg" class="msg err"></div>
@@ -1220,46 +1506,47 @@ function renderWebUiHtml() {
       </div>
     </div>
 
-    <div id="pw-warn" class="warn hidden">You are still using the temporary 6-digit startup password. Change it below to a custom password (minimum 6 characters).</div>
+    <div id="pw-warn" class="warn hidden">Password change required before accessing controls or logs. Choose a password of at least 12 characters.</div>
 
     <div class="grid">
-      <div class="card">
+      <div id="perm-card" class="card">
         <h2>Agent Permissions</h2>
         <p class="muted">Applied immediately to incoming MCP and REST API requests.</p>
         <div style="margin-top:8px">
           <label class="row"><span><span class="row-title">Read-only</span><span class="row-sub">Block file edits, deletes, cPanel changes, and shell</span></span><input id="perm-readOnly" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No shell</span><span class="row-sub">Disable shell_exec completely</span></span><input id="perm-noShell" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No sudo</span><span class="row-sub">Block sudo, su, doas, pkexec, and visudo</span></span><input id="perm-noSudo" type="checkbox" /></label>
-          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Block system paths and root-level commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Drop OS privileges to nobody when running as root and block root paths/commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
         </div>
         <div id="perm-msg" class="msg"></div>
       </div>
 
       <div class="card">
-        <h2>Keepalive / Background</h2>
-        <p class="muted">Choose how to keep the local service active between commands.</p>
-        <div class="btns" style="margin-top:12px" id="ka-buttons">
-          <button type="button" data-ka="off">Off</button>
-          <button type="button" data-ka="ping">Ping (60s)</button>
-          <button type="button" data-ka="tmux">tmux</button>
-          <button type="button" data-ka="screen">screen</button>
-          <button type="button" data-ka="nohup">nohup</button>
+        <div id="ka-section">
+          <h2>Keepalive / Background</h2>
+          <p class="muted">Keeps the service active until the maximum session lifetime expires.</p>
+          <div class="btns" style="margin-top:12px" id="ka-buttons">
+            <button type="button" data-ka="off">Off</button>
+            <button type="button" data-ka="ping">Ping (60s)</button>
+            <button type="button" data-ka="tmux">tmux</button>
+            <button type="button" data-ka="screen">screen</button>
+            <button type="button" data-ka="nohup">nohup</button>
+          </div>
+          <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
+          <div id="ka-msg" class="msg"></div>
+          <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         </div>
-        <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
-        <div id="ka-msg" class="msg"></div>
-
-        <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         <h2>Change Password</h2>
         <form id="pw-form">
           <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required /></div>
-          <div class="field"><label for="pw-new">New password (min 6 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="6" required /></div>
+          <div class="field"><label for="pw-new">New password (min 12 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="12" required /></div>
           <button class="primary" type="submit">Update password</button>
           <div id="pw-msg" class="msg"></div>
         </form>
       </div>
     </div>
 
-    <div class="card">
+    <div id="logs-card" class="card">
       <div class="top" style="margin-bottom:10px">
         <div>
           <h2 style="margin:0">Incoming Requests &amp; Commands</h2>
@@ -1315,11 +1602,18 @@ function renderWebUiHtml() {
 
   function showApp(state) {
     csrf = state.csrf || csrf;
+    const mustChange = !!state.mustChangePassword;
     $('login-view').classList.add('hidden');
     $('app-view').classList.remove('hidden');
     $('title').textContent = 'fik v' + state.version + ' — ' + state.mode;
-    $('meta').textContent = 'Root: ' + state.home + '  |  MCP: ' + (state.mcpUrl || '/mcp');
-    $('pw-warn').classList.toggle('hidden', !!state.passwordChanged);
+    const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
+    if (state.privilegesDropped) metaParts.push('OS privileges: nobody');
+    if (state.expiresAt) metaParts.push('Session expires: ' + state.expiresAt);
+    $('meta').textContent = metaParts.join('  |  ');
+    $('pw-warn').classList.toggle('hidden', !mustChange);
+    $('perm-card').classList.toggle('hidden', mustChange);
+    $('ka-section').classList.toggle('hidden', mustChange);
+    $('logs-card').classList.toggle('hidden', mustChange);
     for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
       $('perm-' + k).checked = !!state.permissions[k];
     }
@@ -1337,9 +1631,13 @@ function renderWebUiHtml() {
     if (ka.pid) parts.push('Worker PID: ' + ka.pid);
     if (ka.lastPingAt) parts.push('Last ping: ' + ka.lastPingAt);
     if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push('Pings: ' + ka.pingCount);
+    if (typeof state.remainingSec === 'number') parts.push('Session left: ' + Math.max(0, Math.floor(state.remainingSec / 60)) + 'm');
     $('ka-status').textContent = parts.join('  |  ');
-    if (!timer && $('auto-refresh').checked) {
+    if (!mustChange && !timer && $('auto-refresh').checked) {
       timer = setInterval(() => { loadLogs(); }, 3000);
+    } else if (mustChange && timer) {
+      clearInterval(timer);
+      timer = null;
     }
   }
 
@@ -1405,7 +1703,7 @@ function renderWebUiHtml() {
     $('login-pass').value = '';
     csrf = r.data.csrf || '';
     await loadState();
-    await loadLogs();
+    if (!r.data.mustChangePassword) await loadLogs();
   });
 
   $('logout-btn').addEventListener('click', async () => {
@@ -1451,14 +1749,15 @@ function renderWebUiHtml() {
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
-    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
+    if (nw.length < 12) { setMsg('pw-msg', 'New password must be at least 12 characters.', true); return; }
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';
     $('pw-new').value = '';
     csrf = r.data.csrf || csrf;
     setMsg('pw-msg', 'Password updated.', false);
-    await loadState();
+    const ok = await loadState();
+    if (ok) await loadLogs();
   });
 
   loadState().then((ok) => { if (ok) loadLogs(); });
@@ -1540,9 +1839,13 @@ async function applyKeepaliveMode(runtime, port, mode) {
   if (st) { st.keepalivePid = runtime.kaPid; st.keepaliveMode = mode; writeState(st); }
 }
 
-async function buildUiStatePayload(config, runtime, csrf) {
+async function buildUiStatePayload(config, runtime, csrf, mustChangePassword) {
   const st = readState();
   const avail = await detectKeepaliveTools();
+  const now = Date.now();
+  const expiresAtMs = runtime.sessionExpiresAt || 0;
+  const remainingSec = expiresAtMs ? Math.max(0, Math.floor((expiresAtMs - now) / 1000)) : null;
+  const isRoot = isRunningAsRoot();
   return {
     ok: true,
     version: VERSION,
@@ -1553,7 +1856,14 @@ async function buildUiStatePayload(config, runtime, csrf) {
       noSudo: Boolean(config.noSudo),
       noRoot: Boolean(config.noRoot),
     },
+    runningAsRoot: isRoot,
+    privilegesDropped: isRoot && Boolean(config.noRoot),
     passwordChanged: Boolean(runtime.passwordChanged),
+    mustChangePassword: Boolean(mustChangePassword),
+    minPasswordLength: UI_MIN_PASSWORD_LEN,
+    startupCodeExpiresAt: !runtime.passwordChanged && runtime.startupCodeExpiresAt ? new Date(runtime.startupCodeExpiresAt).toISOString() : null,
+    expiresAt: expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
+    remainingSec,
     keepalive: {
       mode: runtime.kaMode,
       pid: runtime.kaPid,
@@ -1577,13 +1887,18 @@ function recordActivity(runtime, entry) {
 }
 
 function createServer(config, runtime) {
+  const nowInit = Date.now();
   const rt = runtime || {
     uiSalt: crypto.randomBytes(16).toString('hex'),
     uiPassHash: '',
     passwordChanged: false,
+    startupCodeExpiresAt: nowInit + parseStartupCodeTtlMs(),
+    sessionStartedAt: nowInit,
+    sessionExpiresAt: nowInit + parseMaxLifetimeMs({ maxLifetimeMin: DEFAULT_MAX_LIFETIME_MIN }),
     uiSessions: new Map(),
-    globalLoginFails: [],
-    ipLoginFails: new Map(),
+    failCount: 0,
+    lockUntil: 0,
+    lastFailAt: 0,
     activity: [],
     kaMode: 'off',
     kaTimer: null,
@@ -1632,6 +1947,10 @@ function createServer(config, runtime) {
       });
     });
 
+    if (rt.sessionExpiresAt && Date.now() >= rt.sessionExpiresAt) {
+      return sendJson(res, 410, { error: 'Session expired (maximum lifetime reached). Run start fik for a new session.' });
+    }
+
     if (pathname === '/health' && req.method === 'GET') {
       return sendJson(res, 200, { ok: true, service: 'fik' });
     }
@@ -1641,25 +1960,37 @@ function createServer(config, runtime) {
     }
 
     if (pathname.startsWith('/ui/api/')) {
+      if (verifyBearer(req, config.apiKey)) {
+        return sendJson(res, 403, { error: 'Agent API key cannot access Web UI controls or change password.' });
+      }
       try {
         if (pathname === '/ui/api/login' && req.method === 'POST') {
-          const retryAfter = checkLoginRateLimit(rt, ip);
+          const retryAfter = checkGlobalLockout(rt);
           if (retryAfter > 0) {
             res.setHeader('Retry-After', String(retryAfter));
-            return sendJson(res, 429, { error: 'Too many failed attempts. Try again in 60 seconds.' });
+            return sendJson(res, 429, { error: \`Too many failed attempts. Locked for \${retryAfter} seconds.\` });
           }
           const body = await readJsonBody(req);
+          if (!rt.passwordChanged && rt.startupCodeExpiresAt && Date.now() > rt.startupCodeExpiresAt) {
+            return sendJson(res, 401, { error: 'Startup password expired. Run start fik again to generate a new code.' });
+          }
           if (!rt.uiPassHash || !verifyUiPassword(rt, body.password)) {
-            recordLoginFailure(rt, ip);
+            recordGlobalAuthFailure(rt);
+            const lockWait = checkGlobalLockout(rt);
+            if (lockWait > 0) {
+              res.setHeader('Retry-After', String(lockWait));
+              return sendJson(res, 429, { error: \`Too many failed attempts. Locked for \${lockWait} seconds.\` });
+            }
             return sendJson(res, 401, { error: 'Invalid password.' });
           }
-          rt.ipLoginFails.delete(ip);
+          resetGlobalAuthFailures(rt);
           const token = crypto.randomBytes(32).toString('hex');
           const csrf = crypto.randomBytes(24).toString('hex');
-          rt.uiSessions.set(token, { csrf, expiresAt: Date.now() + UI_SESSION_TTL_MS });
+          const mustChangePassword = !rt.passwordChanged;
+          rt.uiSessions.set(token, { csrf, mustChangePassword, expiresAt: Date.now() + UI_SESSION_TTL_MS });
           const cookie = \`fik_ui=\${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400\${isHttpsRequest(req) ? '; Secure' : ''}\`;
           res.setHeader('Set-Cookie', cookie);
-          return sendJson(res, 200, { ok: true, csrf, passwordChanged: Boolean(rt.passwordChanged) });
+          return sendJson(res, 200, { ok: true, csrf, passwordChanged: Boolean(rt.passwordChanged), mustChangePassword });
         }
 
         const sess = getUiSession(req, rt);
@@ -1669,7 +2000,7 @@ function createServer(config, runtime) {
 
         if (req.method === 'POST') {
           const hdrCsrf = String(req.headers['x-fik-csrf'] || '');
-          if (!hdrCsrf || hdrCsrf !== sess.csrf) {
+          if (!hdrCsrf || !crypto.timingSafeEqual(sha256(hdrCsrf), sha256(sess.csrf))) {
             return sendJson(res, 403, { error: 'Invalid CSRF token.' });
           }
         }
@@ -1680,8 +2011,45 @@ function createServer(config, runtime) {
           return sendJson(res, 200, { ok: true });
         }
         if (pathname === '/ui/api/state' && req.method === 'GET') {
-          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf));
+          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf, sess.mustChangePassword));
         }
+        if (pathname === '/ui/api/password' && req.method === 'POST') {
+          const retryAfter = checkGlobalLockout(rt);
+          if (retryAfter > 0) {
+            res.setHeader('Retry-After', String(retryAfter));
+            return sendJson(res, 429, { error: \`Too many failed attempts. Locked for \${retryAfter} seconds.\` });
+          }
+          const body = await readJsonBody(req);
+          if (!verifyUiPassword(rt, body.currentPassword)) {
+            recordGlobalAuthFailure(rt);
+            const lockWait = checkGlobalLockout(rt);
+            if (lockWait > 0) {
+              res.setHeader('Retry-After', String(lockWait));
+              return sendJson(res, 429, { error: \`Too many failed attempts. Locked for \${lockWait} seconds.\` });
+            }
+            return sendJson(res, 401, { error: 'Current password is incorrect.' });
+          }
+          const nextPw = typeof body.newPassword === 'string' ? body.newPassword : '';
+          if (nextPw.length < UI_MIN_PASSWORD_LEN || nextPw.length > 128) {
+            return sendJson(res, 400, { error: \`New password must be \${UI_MIN_PASSWORD_LEN}-128 characters.\` });
+          }
+          resetGlobalAuthFailures(rt);
+          rt.uiSalt = crypto.randomBytes(16).toString('hex');
+          rt.uiPassHash = hashUiPassword(rt.uiSalt, nextPw);
+          rt.passwordChanged = true;
+          rt.startupCodeExpiresAt = 0;
+          const newCsrf = crypto.randomBytes(24).toString('hex');
+          rt.uiSessions.clear();
+          rt.uiSessions.set(sess.token, { csrf: newCsrf, mustChangePassword: false, expiresAt: Date.now() + UI_SESSION_TTL_MS });
+          const st = readState();
+          if (st) { st.uiPasswordChanged = true; writeState(st); }
+          return sendJson(res, 200, { ok: true, csrf: newCsrf, mustChangePassword: false });
+        }
+
+        if (sess.mustChangePassword) {
+          return sendJson(res, 403, { error: 'Password change required before accessing controls or logs.' });
+        }
+
         if (pathname === '/ui/api/logs' && req.method === 'GET') {
           const rawLimit = Number(parsedUrl.searchParams.get('limit') || 100);
           const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 100, 1), MAX_ACTIVITY_LOGS);
@@ -1704,31 +2072,12 @@ function createServer(config, runtime) {
             };
             writeState(st);
           }
-          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf));
-        }
-        if (pathname === '/ui/api/password' && req.method === 'POST') {
-          const body = await readJsonBody(req);
-          if (!verifyUiPassword(rt, body.currentPassword)) {
-            return sendJson(res, 401, { error: 'Current password is incorrect.' });
-          }
-          const nextPw = typeof body.newPassword === 'string' ? body.newPassword : '';
-          if (nextPw.length < 6 || nextPw.length > 128) {
-            return sendJson(res, 400, { error: 'New password must be 6-128 characters.' });
-          }
-          rt.uiSalt = crypto.randomBytes(16).toString('hex');
-          rt.uiPassHash = hashUiPassword(rt.uiSalt, nextPw);
-          rt.passwordChanged = true;
-          const newCsrf = crypto.randomBytes(24).toString('hex');
-          rt.uiSessions.clear();
-          rt.uiSessions.set(sess.token, { csrf: newCsrf, expiresAt: Date.now() + UI_SESSION_TTL_MS });
-          const st = readState();
-          if (st) { st.uiPasswordChanged = true; writeState(st); }
-          return sendJson(res, 200, { ok: true, csrf: newCsrf });
+          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf, false));
         }
         if (pathname === '/ui/api/keepalive' && req.method === 'POST') {
           const body = await readJsonBody(req);
           await applyKeepaliveMode(rt, rt.port || 0, String(body.mode || 'off'));
-          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf));
+          return sendJson(res, 200, await buildUiStatePayload(config, rt, sess.csrf, false));
         }
         return sendJson(res, 404, { error: 'Not found.' });
       } catch (err) {
@@ -1785,10 +2134,10 @@ function createServer(config, runtime) {
         return sendJson(res, 200, runLogTail(config, parsedUrl.searchParams.get('path') || 'tunnel', parsedUrl.searchParams.get('lines')));
       }
       if (pathname === '/api/v1/proc/list' && req.method === 'GET') {
-        return sendJson(res, 200, await runProcList());
+        return sendJson(res, 200, await runProcList(config));
       }
       if (pathname === '/api/v1/cron/list' && req.method === 'GET') {
-        return sendJson(res, 200, await runCronList());
+        return sendJson(res, 200, await runCronList(config));
       }
       if (pathname === '/api/v1/fs/list' && req.method === 'GET') {
         cmdSummary = summarizeCommandDetail(pathname, { path: parsedUrl.searchParams.get('path') || '.' });
@@ -2165,11 +2514,14 @@ async function launchBackground(flags) {
 
   const method = await detectBackgroundMethod();
   const scriptPath = fileURLToPath(import.meta.url);
-  const childArgs = [process.execPath, scriptPath, 'start', '--bg-child', '--port', String(flags.port), '--home', flags.home];
+  const childArgs = [process.execPath, scriptPath, 'start', '--bg-child', '--port', String(flags.port), '--home', flags.home, '--max-lifetime', String(flags.maxLifetimeMin)];
   if (flags.readOnly) childArgs.push('--read-only');
+  else childArgs.push('--allow-write');
   if (flags.noShell) childArgs.push('--no-shell');
   if (flags.noSudo) childArgs.push('--no-sudo');
+  else childArgs.push('--allow-sudo');
   if (flags.noRoot) childArgs.push('--no-root');
+  else childArgs.push('--allow-root');
   if (flags.noTunnel) childArgs.push('--no-tunnel');
 
   try { fs.writeFileSync(BG_LOG_FILE, '', { mode: 0o600 }); } catch {}
@@ -2262,13 +2614,16 @@ function printBanner(state) {
   console.log(border);
   console.log(\`Web UI:   \${state.uiUrl || state.tunnelUrl + '/'}\`);
   if (state.uiPassword) {
-    console.log(\`Password: \${state.uiPassword}  (change it in the Web UI, min 6 chars)\`);
+    console.log(\`Password: \${state.uiPassword}  (expires in 5m; must change on first login, min 12 chars)\`);
   }
   console.log(\`MCP URL:  \${state.mcpUrl}\`);
   console.log(\`API URL:  \${state.apiUrl}\`);
   console.log(\`API Key:  \${state.apiKey}\`);
   console.log(\`Header:   Authorization: Bearer \${state.apiKey}\`);
   console.log(\`Mode:     \${state.mode}  |  Root: \${state.home}\`);
+  if (state.expiresAt) {
+    console.log(\`Expires:  \${state.expiresAt}  (max session lifetime)\`);
+  }
   if (state.backgroundMode) {
     console.log(\`Session:  background (\${state.backgroundMode}\${state.sessionName ? ': ' + state.sessionName : ''}) — safe to close terminal\`);
   } else {
@@ -2290,6 +2645,8 @@ async function runServeDaemon(flags) {
     throw new Error('Missing API key (expected FIK_API_KEY env or --key flag).');
   }
   const uiPassword = process.env.FIK_UI_PASSWORD || generateUiPassword();
+  const nowInit = Date.now();
+  const maxLifetimeMs = parseMaxLifetimeMs(flags);
   const config = {
     apiKey,
     uiPassword,
@@ -2303,9 +2660,13 @@ async function runServeDaemon(flags) {
     uiSalt: crypto.randomBytes(16).toString('hex'),
     uiPassHash: '',
     passwordChanged: false,
+    startupCodeExpiresAt: nowInit + parseStartupCodeTtlMs(),
+    sessionStartedAt: nowInit,
+    sessionExpiresAt: nowInit + maxLifetimeMs,
     uiSessions: new Map(),
-    globalLoginFails: [],
-    ipLoginFails: new Map(),
+    failCount: 0,
+    lockUntil: 0,
+    lastFailAt: 0,
     activity: [],
     kaMode: 'off',
     kaTimer: null,
@@ -2323,9 +2684,29 @@ async function runServeDaemon(flags) {
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : flags.port;
   rt.port = actualPort;
-  process.once('SIGTERM', () => { stopKeepaliveWorker(rt); process.exit(0); });
-  process.once('SIGINT', () => { stopKeepaliveWorker(rt); process.exit(0); });
-  process.stdout.write(JSON.stringify({ ready: true, port: actualPort, pid: process.pid, keyHash: sha256Hex(apiKey) }) + '\\n');
+  const shutdown = (reason) => {
+    stopKeepaliveWorker(rt);
+    if (reason) {
+      appendAuditLog({ status: 410, durationMs: 0, method: 'SYS', pathname: '/', detail: reason, ip: '127.0.0.1' });
+    }
+    const st = readState();
+    if (st && st.tunnelPid && st.serverPid === process.pid) {
+      killPid(st.tunnelPid);
+    }
+    try { server.close(); } catch {}
+    process.exit(0);
+  };
+  const lifeTimer = setTimeout(() => shutdown('max-session-lifetime-expired'), maxLifetimeMs);
+  lifeTimer.unref();
+  process.once('SIGTERM', () => shutdown(''));
+  process.once('SIGINT', () => shutdown(''));
+  process.stdout.write(JSON.stringify({
+    ready: true,
+    port: actualPort,
+    pid: process.pid,
+    keyHash: sha256Hex(apiKey),
+    expiresAt: new Date(rt.sessionExpiresAt).toISOString(),
+  }) + '\\n');
 }
 
 async function runStart(flags) {
@@ -2349,11 +2730,14 @@ async function runStart(flags) {
   const expectedKeyHash = sha256Hex(apiKey);
   const mode = currentModeLabel(flags);
   const scriptPath = fileURLToPath(import.meta.url);
-  const childArgs = [scriptPath, 'serve', '--port', String(flags.port), '--home', flags.home];
+  const childArgs = [scriptPath, 'serve', '--port', String(flags.port), '--home', flags.home, '--max-lifetime', String(flags.maxLifetimeMin)];
   if (flags.readOnly) childArgs.push('--read-only');
+  else childArgs.push('--allow-write');
   if (flags.noShell) childArgs.push('--no-shell');
   if (flags.noSudo) childArgs.push('--no-sudo');
+  else childArgs.push('--allow-sudo');
   if (flags.noRoot) childArgs.push('--no-root');
+  else childArgs.push('--allow-root');
 
   const serverLogFd = fs.openSync(SERVER_LOG_FILE, 'w', 0o600);
   const errLogFd = fs.openSync(LOG_FILE, 'a', 0o600);
@@ -2462,23 +2846,26 @@ async function runStart(flags) {
       noRoot: Boolean(flags.noRoot),
     },
     startedAt: new Date().toISOString(),
+    expiresAt: serverInfo.expiresAt || new Date(Date.now() + parseMaxLifetimeMs(flags)).toISOString(),
+    maxLifetimeSec: Math.floor(parseMaxLifetimeMs(flags) / 1000),
   };
   const persistedState = { ...state };
   delete persistedState.uiPassword;
   writeState(persistedState);
+  const expiresAtMs = Date.parse(state.expiresAt);
   if (flags.bgChild) {
     writeBgStatus({ status: 'running', pid: process.pid, method: state.backgroundMode, uiPassword });
-    await runKeepaliveLoop(serverInfo.port, true);
+    await runKeepaliveLoop(serverInfo.port, true, expiresAtMs);
     return;
   }
   printBanner(state);
   if (flags.keepalive) {
-    console.log('[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.');
-    await runKeepaliveLoop(serverInfo.port, false);
+    console.log('[fik] Keepalive active (silent ping every 60s, stops at max session lifetime). Press Ctrl+C to return to shell.');
+    await runKeepaliveLoop(serverInfo.port, false, expiresAtMs);
   }
 }
 
-async function runKeepaliveLoop(port, silent = false) {
+async function runKeepaliveLoop(port, silent = false, expiresAtMs = 0) {
   let stopped = false;
   let timer = null;
   let wake = null;
@@ -2493,11 +2880,12 @@ async function runKeepaliveLoop(port, silent = false) {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   while (!stopped) {
+    if (expiresAtMs && Date.now() >= expiresAtMs) break;
     await new Promise((resolve) => {
       wake = resolve;
       timer = setTimeout(resolve, 60000);
     });
-    if (stopped) break;
+    if (stopped || (expiresAtMs && Date.now() >= expiresAtMs)) break;
     try {
       await fetch(\`http://127.0.0.1:\${port}/health\`, { signal: AbortSignal.timeout(5000) });
     } catch {
@@ -2672,11 +3060,14 @@ Options:
                           with --background.)
   --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
                           blocks arbitrary shell commands (shell_exec).
-  --no-sudo               Blocks sudo, su, doas, pkexec, and visudo in shell_exec.
-  --no-root               Blocks system paths and root-level commands in shell_exec.
-  --read-only             Inspect-only mode. Allows host info, logs, processes,
-                          cron list, and file list/search/read. Blocks edits,
-                          deletes, cPanel changes, and shell commands.
+  --no-sudo               Block sudo, su, doas, pkexec, and visudo (default: on).
+  --allow-sudo            Explicitly disable --no-sudo at startup.
+  --no-root               Drop OS privileges to nobody when running as root and
+                          block system paths/commands (default: on).
+  --allow-root            Explicitly disable --no-root at startup.
+  --read-only             Inspect-only mode (default when running as root).
+  --allow-write           Explicitly disable default --read-only when running as root.
+  --max-lifetime <mins>   Maximum session lifetime in minutes (1-1440, default 240).
   --port <number>         Bind local server to a fixed port on 127.0.0.1
                           (defaults to an auto-assigned free port).
   --home <dir>            Confine file tools to <dir> (default: $HOME).
@@ -2792,6 +3183,7 @@ async function main() {
       console.log(\`      Session: background (\${state.backgroundMode}\${state.sessionName ? ': ' + state.sessionName : ''})\`);
     }
     console.log(\`      Started: \${state.startedAt}\`);
+    if (state.expiresAt) console.log(\`      Expires: \${state.expiresAt}\`);
     if (flags.showKey) {
       console.log(\`      API Key: \${state.apiKey}\`);
     } else {

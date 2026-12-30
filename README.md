@@ -72,17 +72,17 @@ Start the API, MCP server, and temporary Cloudflare Tunnel:
 start fik
 ```
 
-Copy the printed block (Web UI link, temporary 6-digit password, MCP URL, REST API URL, Bearer API key, and JSON config). Open the Web UI URL (`/` or `/ui`) on the same tunnel link, sign in with the 6-digit password, and change it to your own password (minimum 6 characters).
+Copy the printed block (Web UI link, temporary 6-digit startup code, MCP URL, REST API URL, Bearer API key, session expiry time, and JSON config). Open the Web UI URL (`/` or `/ui`) on the same tunnel link, sign in with the startup code (expires after 5 minutes), and set your own password (minimum 12 characters). Controls and logs stay locked until the startup code is replaced.
 
 From the Web UI you can:
-- Change the Web UI password (stored as a salted SHA-256 hash in memory, never written in plaintext to `~/.fik/state.json`)
+- Change the Web UI password (minimum 12 characters; stored as a salted SHA-256 hash in memory, never written in plaintext to `~/.fik/state.json`)
 - Toggle agent permissions live (`readOnly`, `noShell`, `noSudo`, `noRoot`)
-- Manage keepalive mode (`off`, `ping`, `tmux`, `screen`, or `nohup`)
+- Manage keepalive mode (`off`, `ping`, `tmux`, `screen`, or `nohup`) — bounded by the session's maximum lifetime
 - Inspect incoming requests and commands with exact UTC timestamps, status, duration, IP, and blocked reasons
 
 Paste the MCP URL, API key, or JSON config into your AI agent (Claude Code / Claude Desktop, Cursor, OpenBot, Windsurf, or any Streamable HTTP MCP client).
 
-If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the previous session, rotates the API key and 6-digit Web UI password, and creates a new tunnel URL. Before printing the banner, `fik` self-checks the public `/health` endpoint and warns clearly if outbound HTTPS from the host is blocked or slow.
+If the temporary Cloudflare Tunnel or session lifetime expires, run `start fik` again. It stops the previous session, rotates the API key and temporary startup code, and creates a new tunnel URL. Before printing the banner, `fik` self-checks the public `/health` endpoint and warns clearly if outbound HTTPS from the host is blocked or slow.
 
 ### Commands
 
@@ -107,9 +107,13 @@ If the temporary Cloudflare Tunnel expires, run `start fik` again. It stops the 
 | `--background`, `--bg` | Recommended when away from screen. Detaches via `tmux`, `screen`, or `nohup` so `fik` keeps running even if your terminal closes or times out (logs in `~/.fik/bg.log`; mutually exclusive with `--keepalive`) |
 | `--keepalive` | Keeps your current terminal open with a silent no-log ping every 60s to prevent idle logout (`Ctrl+C` returns to shell while `fik` stays running; mutually exclusive with `--background`) |
 | `--no-shell` | Allows file edits, search, logs, and `cpanel_uapi`, while blocking arbitrary shell commands (`shell_exec`) |
-| `--no-sudo` | Blocks `sudo`, `su`, `doas`, `pkexec`, and `visudo` in `shell_exec` |
-| `--no-root` | Blocks system paths and root-level commands in `shell_exec` |
-| `--read-only` | Inspect-only mode (`host_info`, `log_tail`, `proc_list`, `cron_list`, `fs_list`, `fs_search`, `fs_read`). Blocks edits, deletes, cPanel changes, and shell commands |
+| `--no-sudo` | Blocks `sudo`, `su`, `doas`, `pkexec`, and `visudo` in `shell_exec` (default: on) |
+| `--allow-sudo` | Explicitly allow sudo-class commands in `shell_exec` |
+| `--no-root` | Drops OS privileges to `nobody` when running as root and blocks system paths/root-level commands (default: on) |
+| `--allow-root` | Explicitly allow running tools as root when `fik` itself runs as root |
+| `--read-only` | Inspect-only mode (`host_info`, `log_tail`, `proc_list`, `cron_list`, `fs_list`, `fs_search`, `fs_read`). Blocks edits, deletes, cPanel changes, and shell commands (default: on when running as root) |
+| `--allow-write` | Explicitly allow writes, deletes, cPanel changes, and shell when running as root |
+| `--max-lifetime <min>` | Hard session lifetime cap in minutes, `1–1440` (default: `240` = 4h). Keepalive never extends this deadline |
 | `--port <number>` | Bind the local server to a fixed port on `127.0.0.1` (defaults to an auto-assigned free port) |
 | `--home <dir>` | Confine file tools to `<dir>` (defaults to `$HOME`) |
 | `--no-tunnel` | Run locally on `127.0.0.1` without opening a public Cloudflare Tunnel |
@@ -155,6 +159,11 @@ All endpoints require `Authorization: Bearer <api_key>` (except `/health`). MCP 
 - Session state is written to `~/.fik/state.json` with owner-only permissions (`0o600`).
 - File tools normalize paths and check realpaths to block directory traversal and symlink escapes outside `--home`.
 - `cpanel_uapi` runs without a shell with strict module, function, and key validation.
+- Safe defaults: `noSudo` and `noRoot` are enabled by default; when started as root, `readOnly` is also enabled by default (explicit `--read-only`, `--no-sudo`, and `--no-root` always win over `--allow-*`).
+- Real OS privilege dropping: when running as root with `noRoot` enabled, every command (`shell_exec`, `cpanel_uapi`, `cron_list`, `proc_list`) and every file tool (`fs_*`, `log_tail`) runs in an isolated child/worker dropped to `nobody` with `FIK_API_KEY` and `FIK_UI_PASSWORD` stripped from its environment, and internal `fik` log shortcuts are blocked.
+- API-key isolation: the agent's Bearer API key / `X-Api-Key` cannot access `/ui/api/*` (returns `403`), toggle permissions, change the Web UI password, or sign in as the Web UI password.
+- Web UI login hardening: 6-digit startup code expires after 5 minutes, first login requires changing to a password of at least 12 characters before controls or logs unlock, and failed login/current-password attempts trigger a global IP-independent escalating lockout (`5 → 60s`, `10 → 300s`, `15+ → 900s`).
+- Hard session lifetime: sessions expire after `--max-lifetime` (default 240 minutes). Keepalive never extends `expiresAt`, and expired sessions stop keepalive workers, kill the tunnel, log `max-session-lifetime-expired`, and return `410`.
 - Use `--read-only` or `--no-shell` whenever full shell access is not needed.
 
 ## Repository Files

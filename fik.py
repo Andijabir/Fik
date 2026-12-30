@@ -54,15 +54,332 @@ MAX_SHELL_OUTPUT = 128 * 1024
 MAX_SEARCH_FILES = 2000
 MAX_ACTIVITY_LOGS = 200
 UI_SESSION_TTL_SEC = 24 * 60 * 60
-UI_LOGIN_WINDOW_SEC = 60.0
-UI_LOGIN_MAX_IP_FAILS = 5
-UI_LOGIN_MAX_GLOBAL_FAILS = 10
+UI_MIN_PASSWORD_LEN = 12
+UI_STARTUP_CODE_TTL_SEC = 5 * 60
+UI_LOCKOUT_THRESHOLD = 5
+UI_LOCKOUT_RESET_WINDOW_SEC = 15 * 60
+DEFAULT_MAX_LIFETIME_MIN = 240
+MAX_LIFETIME_LIMIT_MIN = 1440
 NO_SUDO_RE = re.compile(r"(?:^|[;&|(\n`]\s*)(?:sudo|su|doas|pkexec|visudo)(?=\s|$|[;&|)])", re.IGNORECASE)
 NO_ROOT_RE = re.compile(
     r"(?:^|[;&|(\n`]\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?=\s|$|[;&|)])|(?:\s|^)(?:/etc|/boot|/sbin|/proc|/sys|/dev/(?:sd|nvme|vd|hd))(?:/|\s|$)|rm\s+[^\n]*\s+/(?:\s|$|\*)",
     re.IGNORECASE,
 )
 SKIP_SEARCH_DIRS = {"node_modules", ".git", ".hg", ".svn"}
+
+
+def is_running_as_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def resolve_unprivileged_ids() -> dict[str, Any]:
+    try:
+        passwd = Path("/etc/passwd").read_text(encoding="utf-8", errors="ignore")
+        for line in passwd.splitlines():
+            parts = line.split(":")
+            if parts[0] == "nobody" and len(parts) >= 6:
+                try:
+                    uid = int(parts[2])
+                    gid = int(parts[3])
+                except ValueError:
+                    continue
+                if uid > 0 and gid > 0:
+                    return {"user": "nobody", "uid": uid, "gid": gid, "home": parts[5] or "/nonexistent"}
+    except OSError:
+        pass
+    return {"user": "nobody", "uid": 65534, "gid": 65534, "home": "/nonexistent"}
+
+
+def build_safe_child_env(config: dict[str, Any], drop: dict[str, Any] | None) -> dict[str, str]:
+    path_val = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    if drop:
+        return {
+            "PATH": path_val,
+            "HOME": str(drop["home"]),
+            "USER": str(drop["user"]),
+            "LOGNAME": str(drop["user"]),
+            "LANG": os.environ.get("LANG") or "C.UTF-8",
+        }
+    env = dict(os.environ)
+    env["HOME"] = str(config["home"])
+    env.pop("FIK_API_KEY", None)
+    env.pop("FIK_UI_PASSWORD", None)
+    return env
+
+
+def get_drop_ids_if_needed(config: dict[str, Any]) -> dict[str, Any] | None:
+    return resolve_unprivileged_ids() if (is_running_as_root() and bool(config.get("noRoot"))) else None
+
+
+def drop_subprocess_kwargs(drop: dict[str, Any] | None) -> dict[str, Any]:
+    if not drop:
+        return {}
+    uid = int(drop["uid"])
+    gid = int(drop["gid"])
+    if sys.version_info >= (3, 9):
+        return {"user": uid, "group": gid, "extra_groups": []}
+
+    def _preexec() -> None:
+        if hasattr(os, "setgroups"):
+            os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+
+    return {"preexec_fn": _preexec}
+
+
+def parse_max_lifetime_sec(flags: dict[str, Any] | None = None) -> int:
+    raw_env = os.environ.get("FIK_MAX_LIFETIME_SEC") or ""
+    if raw_env:
+        try:
+            env_sec = float(raw_env)
+            if 0 < env_sec <= MAX_LIFETIME_LIMIT_MIN * 60:
+                return max(1, int(env_sec))
+        except ValueError:
+            pass
+    mins = DEFAULT_MAX_LIFETIME_MIN
+    if flags and flags.get("maxLifetimeMin"):
+        try:
+            mins = int(flags["maxLifetimeMin"])
+        except (TypeError, ValueError):
+            mins = DEFAULT_MAX_LIFETIME_MIN
+    return min(max(mins, 1), MAX_LIFETIME_LIMIT_MIN) * 60
+
+
+def parse_startup_code_ttl_sec() -> int:
+    raw_env = os.environ.get("FIK_STARTUP_CODE_TTL_SEC") or ""
+    if raw_env:
+        try:
+            env_sec = float(raw_env)
+            if 0 < env_sec <= 3600:
+                return max(1, int(env_sec))
+        except ValueError:
+            pass
+    return UI_STARTUP_CODE_TTL_SEC
+
+
+FS_WORKER_PY = r"""
+import json, os, shutil, stat, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+SKIP = {"node_modules", ".git", ".hg", ".svn"}
+req = json.loads(sys.stdin.read())
+
+def confine(root_dir, rel="."):
+    real_root = Path(os.path.realpath(root_dir))
+    r = rel if isinstance(rel, str) and rel else "."
+    candidate = Path(os.path.normpath(os.path.join(str(real_root), r)))
+    root_str = str(real_root)
+    cand_str = str(candidate)
+    if cand_str != root_str and not cand_str.startswith(root_str + os.sep):
+        raise ValueError("Path escapes the configured host root directory.")
+    probe = candidate
+    while not os.path.lexists(str(probe)):
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    if os.path.lexists(str(probe)):
+        if probe.is_symlink() and not os.path.exists(str(probe)):
+            raise ValueError("Symlink target cannot be verified inside the configured host root directory.")
+        try:
+            real_probe = os.path.realpath(str(probe))
+        except OSError as exc:
+            raise ValueError("Symlink target cannot be verified inside the configured host root directory.") from exc
+        if real_probe != root_str and not real_probe.startswith(root_str + os.sep):
+            raise ValueError("Symlink escapes the configured host root directory.")
+    return real_root, candidate
+
+def run():
+    op = req["op"]
+    home = req["home"]
+    args = req["args"]
+    limits = req["limits"]
+    if op == "fs_list":
+        real_root, target = confine(home, args.get("path") or ".")
+        if not target.is_dir():
+            raise ValueError("Target path is not a directory.")
+        entries = []
+        for entry in sorted(target.iterdir(), key=lambda p: p.name):
+            size = 0
+            mtime = None
+            etype = "file"
+            try:
+                st = entry.lstat()
+                size = st.st_size
+                mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
+                if stat.S_ISDIR(st.st_mode):
+                    etype = "dir"
+                elif stat.S_ISLNK(st.st_mode):
+                    etype = "symlink"
+            except OSError:
+                pass
+            entries.append({"name": entry.name, "type": etype, "size": size, "mtime": mtime})
+        return {"path": os.path.relpath(str(target), str(real_root)) or ".", "entries": entries}
+    if op == "fs_read":
+        real_root, target = confine(home, args.get("path"))
+        if not target.is_file():
+            raise ValueError("Target path is not a regular file.")
+        size = target.stat().st_size
+        if size > limits["maxReadBytes"]:
+            raise ValueError("File exceeds read limit.")
+        return {
+            "path": os.path.relpath(str(target), str(real_root)),
+            "size": size,
+            "content": target.read_text(encoding="utf-8", errors="replace"),
+        }
+    if op == "fs_write":
+        real_root, target = confine(home, args.get("path"))
+        encoded = args["content"].encode("utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(encoded)
+        return {"ok": True, "path": os.path.relpath(str(target), str(real_root)), "bytesWritten": len(encoded)}
+    if op == "fs_patch":
+        real_root, target = confine(home, args.get("path"))
+        if not target.is_file():
+            raise ValueError("Target path is not a regular file.")
+        if target.stat().st_size > limits["maxBodyBytes"]:
+            raise ValueError("File exceeds 1 MB patch limit.")
+        original = target.read_text(encoding="utf-8")
+        search = args["search"]
+        replace = args["replace"]
+        replace_all = bool(args.get("replaceAll"))
+        count = original.count(search)
+        if count == 0:
+            raise ValueError("Search text was not found in target file.")
+        if count > 1 and not replace_all:
+            raise ValueError(f"Search text matched {count} times. Provide more context or pass replaceAll: true.")
+        updated = original.replace(search, replace) if replace_all else original.replace(search, replace, 1)
+        encoded = updated.encode("utf-8")
+        if len(encoded) > limits["maxBodyBytes"]:
+            raise ValueError("Patched file exceeds 1 MB size limit.")
+        target.write_bytes(encoded)
+        return {"ok": True, "path": os.path.relpath(str(target), str(real_root)), "replacements": count if replace_all else 1}
+    if op == "fs_delete":
+        real_root, target = confine(home, args.get("path"))
+        if target == real_root:
+            raise ValueError("Refusing to delete the configured host root directory.")
+        if not target.exists() and not target.is_symlink():
+            raise ValueError("Path does not exist.")
+        if target.is_dir() and not target.is_symlink():
+            if args.get("recursive"):
+                shutil.rmtree(target)
+            else:
+                target.rmdir()
+        else:
+            target.unlink()
+        return {"ok": True, "deleted": os.path.relpath(str(target), str(real_root))}
+    if op == "fs_search":
+        query = str(args.get("query") or "")
+        needle = query.lower()
+        try:
+            limit = min(max(int(args.get("maxResults") or 50), 1), 200)
+        except (TypeError, ValueError):
+            limit = 50
+        search_content = bool(args.get("searchContent"))
+        real_root, target = confine(home, args.get("path") or ".")
+        if not target.is_dir():
+            raise ValueError("Search target path is not a directory.")
+        matches = []
+        scanned = 0
+        truncated = False
+        stack = [target]
+        while stack and len(matches) < limit and scanned < limits["maxSearchFiles"]:
+            current = stack.pop()
+            try:
+                entries = sorted(current.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if len(matches) >= limit or scanned >= limits["maxSearchFiles"]:
+                    truncated = True
+                    break
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    if entry.name not in SKIP:
+                        stack.append(entry)
+                    continue
+                if not entry.is_file():
+                    continue
+                scanned += 1
+                rel = os.path.relpath(str(entry), str(real_root))
+                name_hit = needle in entry.name.lower()
+                content_hit = None
+                if search_content:
+                    try:
+                        if entry.stat().st_size <= limits["maxReadBytes"]:
+                            raw = entry.read_bytes()
+                            if b"\x00" not in raw[:1024]:
+                                for idx, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), start=1):
+                                    if needle in line.lower():
+                                        content_hit = {"line": idx, "snippet": line[:200]}
+                                        break
+                    except OSError:
+                        pass
+                if name_hit or content_hit:
+                    item = {"path": rel, "matchType": "both" if (name_hit and content_hit) else ("name" if name_hit else "content")}
+                    if content_hit:
+                        item.update(content_hit)
+                    matches.append(item)
+        if stack and scanned >= limits["maxSearchFiles"]:
+            truncated = True
+        return {"query": query, "path": os.path.relpath(str(target), str(real_root)) or ".", "contentSearch": search_content, "matches": matches, "scanned": scanned, "truncated": truncated}
+    if op == "log_tail":
+        try:
+            count = min(max(int(args.get("lines") or 50), 1), 500)
+        except (TypeError, ValueError):
+            count = 50
+        real_root, target = confine(home, args["path"])
+        if not target.is_file():
+            raise ValueError("Target path is not a regular file.")
+        size = target.stat().st_size
+        start = max(0, size - 256 * 1024)
+        with open(target, "rb") as fh:
+            fh.seek(start)
+            chunk = fh.read()
+        all_lines = chunk.decode("utf-8", errors="replace").splitlines()
+        return {"source": os.path.relpath(str(target), str(real_root)), "lines": count, "exists": True, "content": "\n".join(all_lines[-count:])}
+    raise ValueError(f"Unknown worker op: {op}")
+
+try:
+    sys.stdout.write(json.dumps({"ok": True, "result": run()}))
+except Exception as exc:
+    sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
+"""
+
+
+def run_fs_op_as_dropped(config: dict[str, Any], op: str, args: dict[str, Any]) -> Any:
+    drop = resolve_unprivileged_ids()
+    payload = json.dumps({
+        "op": op,
+        "home": config["home"],
+        "args": args,
+        "limits": {
+            "maxBodyBytes": MAX_BODY_BYTES,
+            "maxReadBytes": MAX_READ_BYTES,
+            "maxSearchFiles": MAX_SEARCH_FILES,
+        },
+    })
+    kwargs = drop_subprocess_kwargs(drop)
+    proc = subprocess.run(
+        [sys.executable, "-c", FS_WORKER_PY],
+        input=payload,
+        env=build_safe_child_env(config, drop),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        shell=False,
+        **kwargs,
+    )
+    try:
+        parsed = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Dropped-privilege worker returned invalid output: {(proc.stderr or '').strip()[:200]}") from exc
+    if not isinstance(parsed, dict) or not parsed.get("ok"):
+        raise ValueError(str(parsed.get("error") if isinstance(parsed, dict) else "Operation denied under dropped privileges (noRoot)."))
+    return parsed["result"]
 
 
 def ensure_dirs() -> None:
@@ -224,24 +541,46 @@ def get_ui_session(headers: Any, runtime: dict[str, Any]) -> tuple[str, dict[str
         return token, dict(sess)
 
 
-def check_login_rate_limit(runtime: dict[str, Any], ip: str) -> int:
+def check_global_lockout(runtime: dict[str, Any]) -> int:
     now = time.time()
     with runtime["lock"]:
-        runtime["globalLoginFails"] = [t for t in runtime["globalLoginFails"] if now - t < UI_LOGIN_WINDOW_SEC]
-        if len(runtime["globalLoginFails"]) >= UI_LOGIN_MAX_GLOBAL_FAILS:
-            return 60
-        ip_list = [t for t in runtime["ipLoginFails"].get(ip, []) if now - t < UI_LOGIN_WINDOW_SEC]
-        runtime["ipLoginFails"][ip] = ip_list
-        if len(ip_list) >= UI_LOGIN_MAX_IP_FAILS:
-            return 60
+        lock_until = float(runtime.get("lockUntil") or 0.0)
+        if lock_until and now < lock_until:
+            return max(1, int((lock_until - now) + 0.999))
+        last_fail = float(runtime.get("lastFailAt") or 0.0)
+        if last_fail and (now - last_fail) > UI_LOCKOUT_RESET_WINDOW_SEC:
+            runtime["failCount"] = 0
+            runtime["lockUntil"] = 0.0
     return 0
 
 
-def record_login_failure(runtime: dict[str, Any], ip: str) -> None:
+def record_global_auth_failure(runtime: dict[str, Any]) -> int:
     now = time.time()
     with runtime["lock"]:
-        runtime["globalLoginFails"].append(now)
-        runtime["ipLoginFails"].setdefault(ip, []).append(now)
+        last_fail = float(runtime.get("lastFailAt") or 0.0)
+        lock_until = float(runtime.get("lockUntil") or 0.0)
+        if last_fail and (now - last_fail) > UI_LOCKOUT_RESET_WINDOW_SEC and now >= lock_until:
+            runtime["failCount"] = 0
+        count = int(runtime.get("failCount") or 0) + 1
+        runtime["failCount"] = count
+        runtime["lastFailAt"] = now
+        if count >= 15:
+            runtime["lockUntil"] = now + 900.0
+        elif count >= 10:
+            runtime["lockUntil"] = now + 300.0
+        elif count >= UI_LOCKOUT_THRESHOLD:
+            runtime["lockUntil"] = now + 60.0
+        new_until = float(runtime.get("lockUntil") or 0.0)
+        if new_until > now:
+            return max(1, int((new_until - now) + 0.999))
+    return 0
+
+
+def reset_global_auth_failures(runtime: dict[str, Any]) -> None:
+    with runtime["lock"]:
+        runtime["failCount"] = 0
+        runtime["lockUntil"] = 0.0
+        runtime["lastFailAt"] = 0.0
 
 
 def current_mode_label(config: dict[str, Any]) -> str:
@@ -470,6 +809,8 @@ def run_host_info(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_fs_list(config: dict[str, Any], rel_path: str = ".") -> dict[str, Any]:
+    if get_drop_ids_if_needed(config):
+        return run_fs_op_as_dropped(config, "fs_list", {"path": rel_path})
     real_root, target = resolve_confined_path(config["home"], rel_path)
     if not target.is_dir():
         raise ValueError("Target path is not a directory.")
@@ -496,6 +837,8 @@ def run_fs_list(config: dict[str, Any], rel_path: str = ".") -> dict[str, Any]:
 def run_fs_read(config: dict[str, Any], rel_path: Any) -> dict[str, Any]:
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ValueError('Missing required "path" string.')
+    if get_drop_ids_if_needed(config):
+        return run_fs_op_as_dropped(config, "fs_read", {"path": rel_path})
     real_root, target = resolve_confined_path(config["home"], rel_path)
     if not target.is_file():
         raise ValueError("Target path is not a regular file.")
@@ -519,6 +862,8 @@ def run_fs_write(config: dict[str, Any], rel_path: Any, content: Any) -> dict[st
     encoded = content.encode("utf-8")
     if len(encoded) > MAX_BODY_BYTES:
         raise ValueError("Content exceeds 1 MB write limit.")
+    if get_drop_ids_if_needed(config):
+        return run_fs_op_as_dropped(config, "fs_write", {"path": rel_path, "content": content})
     real_root, target = resolve_confined_path(config["home"], rel_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(encoded)
@@ -532,6 +877,13 @@ def run_fs_write(config: dict[str, Any], rel_path: Any, content: Any) -> dict[st
 def run_fs_search(config: dict[str, Any], query: Any, rel_path: str = ".", search_content: bool = False, max_results: Any = 50) -> dict[str, Any]:
     if not isinstance(query, str) or not query.strip():
         raise ValueError('Missing required "query" string.')
+    if get_drop_ids_if_needed(config):
+        return run_fs_op_as_dropped(config, "fs_search", {
+            "query": query,
+            "path": rel_path or ".",
+            "searchContent": bool(search_content),
+            "maxResults": max_results,
+        })
     needle = query.lower()
     try:
         limit = min(max(int(max_results), 1), 200)
@@ -608,6 +960,13 @@ def run_fs_patch(config: dict[str, Any], rel_path: Any, search: Any, replace: An
         raise ValueError('Missing required non-empty "search" string.')
     if not isinstance(replace, str):
         raise ValueError('Missing required "replace" string.')
+    if get_drop_ids_if_needed(config):
+        return run_fs_op_as_dropped(config, "fs_patch", {
+            "path": rel_path,
+            "search": search,
+            "replace": replace,
+            "replaceAll": bool(replace_all),
+        })
     real_root, target = resolve_confined_path(config["home"], rel_path)
     if not target.is_file():
         raise ValueError("Target path is not a regular file.")
@@ -643,11 +1002,15 @@ def run_log_tail(config: dict[str, Any], source_path: Any = "tunnel", lines: Any
     }
     key = source_path.strip() if isinstance(source_path, str) and source_path.strip() else "tunnel"
     if key in shortcuts:
+        if get_drop_ids_if_needed(config):
+            raise ValueError("Internal fik log shortcuts are blocked when running as root with noRoot enabled.")
         target = shortcuts[key]
         label = key
         if not target.exists():
             return {"source": label, "lines": count, "exists": False, "content": ""}
     else:
+        if get_drop_ids_if_needed(config):
+            return run_fs_op_as_dropped(config, "log_tail", {"path": key, "lines": count})
         real_root, target = resolve_confined_path(config["home"], key)
         label = os.path.relpath(str(target), str(real_root))
         if not target.is_file():
@@ -666,17 +1029,21 @@ def run_log_tail(config: dict[str, Any], source_path: Any = "tunnel", lines: Any
     }
 
 
-def run_proc_list() -> dict[str, Any]:
-    user = ""
-    try:
-        user = os.environ.get("USER") or ""
-        if not user and hasattr(os, "getuid"):
-            import pwd
-            user = pwd.getpwuid(os.getuid()).pw_name
-    except Exception:
-        user = str(os.getuid()) if hasattr(os, "getuid") else ""
+def run_proc_list(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    drop = get_drop_ids_if_needed(config) if config else None
+    user = str(drop["user"]) if drop else ""
+    if not drop:
+        try:
+            user = os.environ.get("USER") or ""
+            if not user and hasattr(os, "getuid"):
+                import pwd
+                user = pwd.getpwuid(os.getuid()).pw_name
+        except Exception:
+            user = str(os.getuid()) if hasattr(os, "getuid") else ""
     argv = ["ps", "-u", user, "-o", "pid=,pcpu=,pmem=,args="] if user else ["ps", "-o", "pid=,pcpu=,pmem=,args="]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, shell=False)
+    kwargs = drop_subprocess_kwargs(drop)
+    env = build_safe_child_env(config, drop) if config else None
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, shell=False, env=env, **kwargs)
     processes = []
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
@@ -692,9 +1059,12 @@ def run_proc_list() -> dict[str, Any]:
     return {"user": user or "current", "count": len(processes), "processes": processes}
 
 
-def run_cron_list() -> dict[str, Any]:
+def run_cron_list(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    drop = get_drop_ids_if_needed(config) if config else None
+    kwargs = drop_subprocess_kwargs(drop)
+    env = build_safe_child_env(config, drop) if config else None
     try:
-        proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5, shell=False)
+        proc = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5, shell=False, env=env, **kwargs)
     except FileNotFoundError:
         return {"entries": [], "note": "crontab command is not available on this host."}
     if proc.returncode != 0:
@@ -710,6 +1080,8 @@ def run_fs_delete(config: dict[str, Any], rel_path: Any, recursive: bool = False
         raise ValueError("Server is running in --read-only mode.")
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ValueError('Missing required "path" string.')
+    if get_drop_ids_if_needed(config):
+        return run_fs_op_as_dropped(config, "fs_delete", {"path": rel_path, "recursive": bool(recursive)})
     real_root, target = resolve_confined_path(config["home"], rel_path)
     if target == real_root:
         raise ValueError("Refusing to delete the configured host root directory.")
@@ -739,7 +1111,18 @@ def run_cpanel_uapi(config: dict[str, Any], module_name: Any, func_name: Any, ar
             if not re.match(r"^[A-Za-z0-9_.-]+$", str(k)):
                 raise ValueError(f"Invalid UAPI parameter key: {k}")
             argv.append(f"{k}={v}")
-    proc = subprocess.run(argv, cwd=config["home"], capture_output=True, text=True, timeout=20, shell=False)
+    drop = get_drop_ids_if_needed(config)
+    kwargs = drop_subprocess_kwargs(drop)
+    proc = subprocess.run(
+        argv,
+        cwd=config["home"],
+        env=build_safe_child_env(config, drop),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        shell=False,
+        **kwargs,
+    )
     parsed: Any
     try:
         parsed = json.loads(proc.stdout)
@@ -766,8 +1149,9 @@ def run_shell_exec(config: dict[str, Any], command: Any, rel_cwd: str = ".", tim
         clamped_ms = min(max(int(timeout_ms), 1000), 60000)
     except (TypeError, ValueError):
         clamped_ms = 30000
-    env = dict(os.environ)
-    env["HOME"] = config["home"]
+    drop = get_drop_ids_if_needed(config)
+    env = build_safe_child_env(config, drop)
+    kwargs = drop_subprocess_kwargs(drop)
     try:
         proc = subprocess.run(
             ["/bin/sh", "-c", command],
@@ -777,6 +1161,7 @@ def run_shell_exec(config: dict[str, Any], command: Any, rel_cwd: str = ".", tim
             text=True,
             timeout=clamped_ms / 1000.0,
             shell=False,
+            **kwargs,
         )
         stdout = proc.stdout[:MAX_SHELL_OUTPUT]
         stderr = proc.stderr[:MAX_SHELL_OUTPUT]
@@ -808,9 +1193,9 @@ def execute_tool(config: dict[str, Any], name: str, args: dict[str, Any]) -> Any
     if name == "log_tail":
         return run_log_tail(config, args.get("path", "tunnel"), args.get("lines", 50))
     if name == "proc_list":
-        return run_proc_list()
+        return run_proc_list(config)
     if name == "cron_list":
-        return run_cron_list()
+        return run_cron_list(config)
     if name == "fs_list":
         return run_fs_list(config, args.get("path", "."))
     if name == "fs_search":
@@ -963,11 +1348,11 @@ def render_web_ui_html() -> str:
 <div class="wrap">
   <div id="login-view" class="card login-box">
     <h1>fik Control Panel</h1>
-    <p class="muted">Enter the 6-digit password printed in your terminal when fik started (or your updated password).</p>
+    <p class="muted">Enter the temporary 6-digit startup code printed in your terminal (expires after 5 minutes) or your custom password.</p>
     <form id="login-form" style="margin-top:14px">
       <div class="field">
         <label for="login-pass">Password</label>
-        <input id="login-pass" type="password" autocomplete="current-password" placeholder="6-digit password" required />
+        <input id="login-pass" type="password" autocomplete="current-password" placeholder="Startup code or password" required />
       </div>
       <button class="primary" type="submit" style="width:100%">Unlock</button>
       <div id="login-msg" class="msg err"></div>
@@ -986,46 +1371,47 @@ def render_web_ui_html() -> str:
       </div>
     </div>
 
-    <div id="pw-warn" class="warn hidden">You are still using the temporary 6-digit startup password. Change it below to a custom password (minimum 6 characters).</div>
+    <div id="pw-warn" class="warn hidden">Password change required before accessing controls or logs. Choose a password of at least 12 characters.</div>
 
     <div class="grid">
-      <div class="card">
+      <div id="perm-card" class="card">
         <h2>Agent Permissions</h2>
         <p class="muted">Applied immediately to incoming MCP and REST API requests.</p>
         <div style="margin-top:8px">
           <label class="row"><span><span class="row-title">Read-only</span><span class="row-sub">Block file edits, deletes, cPanel changes, and shell</span></span><input id="perm-readOnly" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No shell</span><span class="row-sub">Disable shell_exec completely</span></span><input id="perm-noShell" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No sudo</span><span class="row-sub">Block sudo, su, doas, pkexec, and visudo</span></span><input id="perm-noSudo" type="checkbox" /></label>
-          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Block system paths and root-level commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Drop OS privileges to nobody when running as root and block root paths/commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
         </div>
         <div id="perm-msg" class="msg"></div>
       </div>
 
       <div class="card">
-        <h2>Keepalive / Background</h2>
-        <p class="muted">Choose how to keep the local service active between commands.</p>
-        <div class="btns" style="margin-top:12px" id="ka-buttons">
-          <button type="button" data-ka="off">Off</button>
-          <button type="button" data-ka="ping">Ping (60s)</button>
-          <button type="button" data-ka="tmux">tmux</button>
-          <button type="button" data-ka="screen">screen</button>
-          <button type="button" data-ka="nohup">nohup</button>
+        <div id="ka-section">
+          <h2>Keepalive / Background</h2>
+          <p class="muted">Keeps the service active until the maximum session lifetime expires.</p>
+          <div class="btns" style="margin-top:12px" id="ka-buttons">
+            <button type="button" data-ka="off">Off</button>
+            <button type="button" data-ka="ping">Ping (60s)</button>
+            <button type="button" data-ka="tmux">tmux</button>
+            <button type="button" data-ka="screen">screen</button>
+            <button type="button" data-ka="nohup">nohup</button>
+          </div>
+          <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
+          <div id="ka-msg" class="msg"></div>
+          <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         </div>
-        <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
-        <div id="ka-msg" class="msg"></div>
-
-        <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         <h2>Change Password</h2>
         <form id="pw-form">
           <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required /></div>
-          <div class="field"><label for="pw-new">New password (min 6 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="6" required /></div>
+          <div class="field"><label for="pw-new">New password (min 12 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="12" required /></div>
           <button class="primary" type="submit">Update password</button>
           <div id="pw-msg" class="msg"></div>
         </form>
       </div>
     </div>
 
-    <div class="card">
+    <div id="logs-card" class="card">
       <div class="top" style="margin-bottom:10px">
         <div>
           <h2 style="margin:0">Incoming Requests &amp; Commands</h2>
@@ -1081,11 +1467,18 @@ def render_web_ui_html() -> str:
 
   function showApp(state) {
     csrf = state.csrf || csrf;
+    const mustChange = !!state.mustChangePassword;
     $('login-view').classList.add('hidden');
     $('app-view').classList.remove('hidden');
     $('title').textContent = 'fik v' + state.version + ' — ' + state.mode;
-    $('meta').textContent = 'Root: ' + state.home + '  |  MCP: ' + (state.mcpUrl || '/mcp');
-    $('pw-warn').classList.toggle('hidden', !!state.passwordChanged);
+    const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
+    if (state.privilegesDropped) metaParts.push('OS privileges: nobody');
+    if (state.expiresAt) metaParts.push('Session expires: ' + state.expiresAt);
+    $('meta').textContent = metaParts.join('  |  ');
+    $('pw-warn').classList.toggle('hidden', !mustChange);
+    $('perm-card').classList.toggle('hidden', mustChange);
+    $('ka-section').classList.toggle('hidden', mustChange);
+    $('logs-card').classList.toggle('hidden', mustChange);
     for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
       $('perm-' + k).checked = !!state.permissions[k];
     }
@@ -1103,9 +1496,13 @@ def render_web_ui_html() -> str:
     if (ka.pid) parts.push('Worker PID: ' + ka.pid);
     if (ka.lastPingAt) parts.push('Last ping: ' + ka.lastPingAt);
     if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push('Pings: ' + ka.pingCount);
+    if (typeof state.remainingSec === 'number') parts.push('Session left: ' + Math.max(0, Math.floor(state.remainingSec / 60)) + 'm');
     $('ka-status').textContent = parts.join('  |  ');
-    if (!timer && $('auto-refresh').checked) {
+    if (!mustChange && !timer && $('auto-refresh').checked) {
       timer = setInterval(() => { loadLogs(); }, 3000);
+    } else if (mustChange && timer) {
+      clearInterval(timer);
+      timer = null;
     }
   }
 
@@ -1171,7 +1568,7 @@ def render_web_ui_html() -> str:
     $('login-pass').value = '';
     csrf = r.data.csrf || '';
     await loadState();
-    await loadLogs();
+    if (!r.data.mustChangePassword) await loadLogs();
   });
 
   $('logout-btn').addEventListener('click', async () => {
@@ -1217,14 +1614,15 @@ def render_web_ui_html() -> str:
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
-    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
+    if (nw.length < 12) { setMsg('pw-msg', 'New password must be at least 12 characters.', true); return; }
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';
     $('pw-new').value = '';
     csrf = r.data.csrf || csrf;
     setMsg('pw-msg', 'Password updated.', false);
-    await loadState();
+    const ok = await loadState();
+    if (ok) await loadLogs();
   });
 
   loadState().then((ok) => { if (ok) loadLogs(); });
@@ -1332,10 +1730,16 @@ def apply_keepalive_mode(runtime: dict[str, Any], port: int, mode: str) -> None:
         write_state(st)
 
 
-def build_ui_state_payload(config: dict[str, Any], runtime: dict[str, Any], csrf: str) -> dict[str, Any]:
+def build_ui_state_payload(config: dict[str, Any], runtime: dict[str, Any], csrf: str, must_change_password: bool = False) -> dict[str, Any]:
     st = read_state()
     avail = detect_keepalive_tools()
+    now = time.time()
+    is_root = is_running_as_root()
     with runtime["lock"]:
+        expires_at = float(runtime.get("sessionExpiresAt") or 0.0)
+        startup_exp = float(runtime.get("startupCodeExpiresAt") or 0.0)
+        pw_changed = bool(runtime["passwordChanged"])
+        remaining_sec = max(0, int(expires_at - now)) if expires_at else None
         return {
             "ok": True,
             "version": VERSION,
@@ -1346,7 +1750,14 @@ def build_ui_state_payload(config: dict[str, Any], runtime: dict[str, Any], csrf
                 "noSudo": bool(config.get("noSudo")),
                 "noRoot": bool(config.get("noRoot")),
             },
-            "passwordChanged": bool(runtime["passwordChanged"]),
+            "runningAsRoot": is_root,
+            "privilegesDropped": is_root and bool(config.get("noRoot")),
+            "passwordChanged": pw_changed,
+            "mustChangePassword": bool(must_change_password),
+            "minPasswordLength": UI_MIN_PASSWORD_LEN,
+            "startupCodeExpiresAt": datetime.fromtimestamp(startup_exp, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z") if (not pw_changed and startup_exp) else None,
+            "expiresAt": datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z") if expires_at else None,
+            "remainingSec": remaining_sec,
             "keepalive": {
                 "mode": runtime["kaMode"],
                 "pid": runtime["kaPid"],
@@ -1368,16 +1779,23 @@ def record_activity(runtime: dict[str, Any], entry: dict[str, Any]) -> None:
         del runtime["activity"][MAX_ACTIVITY_LOGS:]
 
 
-def new_runtime(ui_password: str = "") -> dict[str, Any]:
+def new_runtime(ui_password: str = "", startup_code_ttl_sec: int | None = None, max_lifetime_sec: int | None = None) -> dict[str, Any]:
+    now = time.time()
+    ttl = parse_startup_code_ttl_sec() if startup_code_ttl_sec is None else startup_code_ttl_sec
+    life = parse_max_lifetime_sec() if max_lifetime_sec is None else max_lifetime_sec
     salt = secrets.token_hex(16)
     return {
         "lock": threading.Lock(),
         "uiSalt": salt,
         "uiPassHash": hash_ui_password(salt, ui_password) if ui_password else "",
         "passwordChanged": False,
+        "startupCodeExpiresAt": now + ttl,
+        "sessionStartedAt": now,
+        "sessionExpiresAt": now + life,
         "uiSessions": {},
-        "globalLoginFails": [],
-        "ipLoginFails": {},
+        "failCount": 0,
+        "lockUntil": 0.0,
+        "lastFailAt": 0.0,
         "activity": [],
         "kaMode": "off",
         "kaStop": None,
@@ -1459,6 +1877,10 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
             ip = cf_ip or xff or remote
 
             try:
+                if rt.get("sessionExpiresAt") and time.time() >= float(rt["sessionExpiresAt"]):
+                    self.send_json(410, {"error": "Session expired (maximum lifetime reached). Run start fik for a new session."})
+                    return
+
                 if pathname == "/health" and method == "GET":
                     self.send_json(200, {"ok": True, "service": "fik"})
                     return
@@ -1468,27 +1890,40 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                     return
 
                 if pathname.startswith("/ui/api/"):
+                    if verify_bearer(self.headers, config["apiKey"]):
+                        self.send_json(403, {"error": "Agent API key cannot access Web UI controls or change password."})
+                        return
                     try:
                         if pathname == "/ui/api/login" and method == "POST":
-                            retry_after = check_login_rate_limit(rt, ip)
+                            retry_after = check_global_lockout(rt)
                             if retry_after > 0:
-                                self.send_json(429, {"error": "Too many failed attempts. Try again in 60 seconds."}, {"Retry-After": str(retry_after)})
+                                self.send_json(429, {"error": f"Too many failed attempts. Locked for {retry_after} seconds."}, {"Retry-After": str(retry_after)})
                                 return
                             body = self.read_json()
+                            with rt["lock"]:
+                                pw_changed = bool(rt["passwordChanged"])
+                                startup_exp = float(rt.get("startupCodeExpiresAt") or 0.0)
+                            if not pw_changed and startup_exp and time.time() > startup_exp:
+                                self.send_json(401, {"error": "Startup password expired. Run start fik again to generate a new code."})
+                                return
                             if not rt["uiPassHash"] or not verify_ui_password(rt, body.get("password")):
-                                record_login_failure(rt, ip)
+                                lock_wait = record_global_auth_failure(rt)
+                                if lock_wait > 0:
+                                    self.send_json(429, {"error": f"Too many failed attempts. Locked for {lock_wait} seconds."}, {"Retry-After": str(lock_wait)})
+                                    return
                                 self.send_json(401, {"error": "Invalid password."})
                                 return
+                            reset_global_auth_failures(rt)
                             with rt["lock"]:
-                                rt["ipLoginFails"].pop(ip, None)
                                 token = secrets.token_hex(32)
                                 csrf = secrets.token_hex(24)
-                                rt["uiSessions"][token] = {"csrf": csrf, "expiresAt": time.time() + UI_SESSION_TTL_SEC}
                                 pw_changed = bool(rt["passwordChanged"])
+                                must_change = not pw_changed
+                                rt["uiSessions"][token] = {"csrf": csrf, "mustChangePassword": must_change, "expiresAt": time.time() + UI_SESSION_TTL_SEC}
                             secure = "; Secure" if is_https_request(self.headers) else ""
                             self.send_json(
                                 200,
-                                {"ok": True, "csrf": csrf, "passwordChanged": pw_changed},
+                                {"ok": True, "csrf": csrf, "passwordChanged": pw_changed, "mustChangePassword": must_change},
                                 {"Set-Cookie": f"fik_ui={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400{secure}"},
                             )
                             return
@@ -1516,8 +1951,46 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                             )
                             return
                         if pathname == "/ui/api/state" and method == "GET":
-                            self.send_json(200, build_ui_state_payload(config, rt, str(sess["csrf"])))
+                            self.send_json(200, build_ui_state_payload(config, rt, str(sess["csrf"]), bool(sess.get("mustChangePassword"))))
                             return
+                        if pathname == "/ui/api/password" and method == "POST":
+                            retry_after = check_global_lockout(rt)
+                            if retry_after > 0:
+                                self.send_json(429, {"error": f"Too many failed attempts. Locked for {retry_after} seconds."}, {"Retry-After": str(retry_after)})
+                                return
+                            body = self.read_json()
+                            if not verify_ui_password(rt, body.get("currentPassword")):
+                                lock_wait = record_global_auth_failure(rt)
+                                if lock_wait > 0:
+                                    self.send_json(429, {"error": f"Too many failed attempts. Locked for {lock_wait} seconds."}, {"Retry-After": str(lock_wait)})
+                                    return
+                                self.send_json(401, {"error": "Current password is incorrect."})
+                                return
+                            next_pw = body.get("newPassword") if isinstance(body.get("newPassword"), str) else ""
+                            if len(next_pw) < UI_MIN_PASSWORD_LEN or len(next_pw) > 128:
+                                self.send_json(400, {"error": f"New password must be {UI_MIN_PASSWORD_LEN}-128 characters."})
+                                return
+                            reset_global_auth_failures(rt)
+                            new_csrf = secrets.token_hex(24)
+                            with rt["lock"]:
+                                salt = secrets.token_hex(16)
+                                rt["uiSalt"] = salt
+                                rt["uiPassHash"] = hash_ui_password(salt, next_pw)
+                                rt["passwordChanged"] = True
+                                rt["startupCodeExpiresAt"] = 0.0
+                                rt["uiSessions"].clear()
+                                rt["uiSessions"][sess_token] = {"csrf": new_csrf, "mustChangePassword": False, "expiresAt": time.time() + UI_SESSION_TTL_SEC}
+                            st = read_state()
+                            if st:
+                                st["uiPasswordChanged"] = True
+                                write_state(st)
+                            self.send_json(200, {"ok": True, "csrf": new_csrf, "mustChangePassword": False})
+                            return
+
+                        if sess.get("mustChangePassword"):
+                            self.send_json(403, {"error": "Password change required before accessing controls or logs."})
+                            return
+
                         if pathname == "/ui/api/logs" and method == "GET":
                             try:
                                 raw_limit = int(qs.get("limit", ["100"])[0])
@@ -1544,35 +2017,12 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                                         "noRoot": bool(config.get("noRoot")),
                                     }
                                     write_state(st)
-                            self.send_json(200, build_ui_state_payload(config, rt, str(sess["csrf"])))
-                            return
-                        if pathname == "/ui/api/password" and method == "POST":
-                            body = self.read_json()
-                            if not verify_ui_password(rt, body.get("currentPassword")):
-                                self.send_json(401, {"error": "Current password is incorrect."})
-                                return
-                            next_pw = body.get("newPassword") if isinstance(body.get("newPassword"), str) else ""
-                            if len(next_pw) < 6 or len(next_pw) > 128:
-                                self.send_json(400, {"error": "New password must be 6-128 characters."})
-                                return
-                            new_csrf = secrets.token_hex(24)
-                            with rt["lock"]:
-                                salt = secrets.token_hex(16)
-                                rt["uiSalt"] = salt
-                                rt["uiPassHash"] = hash_ui_password(salt, next_pw)
-                                rt["passwordChanged"] = True
-                                rt["uiSessions"].clear()
-                                rt["uiSessions"][sess_token] = {"csrf": new_csrf, "expiresAt": time.time() + UI_SESSION_TTL_SEC}
-                            st = read_state()
-                            if st:
-                                st["uiPasswordChanged"] = True
-                                write_state(st)
-                            self.send_json(200, {"ok": True, "csrf": new_csrf})
+                            self.send_json(200, build_ui_state_payload(config, rt, str(sess["csrf"]), False))
                             return
                         if pathname == "/ui/api/keepalive" and method == "POST":
                             body = self.read_json()
                             apply_keepalive_mode(rt, int(rt.get("port") or 0), str(body.get("mode") or "off"))
-                            self.send_json(200, build_ui_state_payload(config, rt, str(sess["csrf"])))
+                            self.send_json(200, build_ui_state_payload(config, rt, str(sess["csrf"]), False))
                             return
                         self.send_json(404, {"error": "Not found."})
                         return
@@ -1629,9 +2079,9 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                     cmd_summary = summarize_command_detail(pathname, {"path": qs.get("path", ["tunnel"])[0]})
                     self.send_json(200, run_log_tail(config, qs.get("path", ["tunnel"])[0], qs.get("lines", ["50"])[0]))
                 elif pathname == "/api/v1/proc/list" and method == "GET":
-                    self.send_json(200, run_proc_list())
+                    self.send_json(200, run_proc_list(config))
                 elif pathname == "/api/v1/cron/list" and method == "GET":
-                    self.send_json(200, run_cron_list())
+                    self.send_json(200, run_cron_list(config))
                 elif pathname == "/api/v1/fs/list" and method == "GET":
                     cmd_summary = summarize_command_detail(pathname, {"path": qs.get("path", ["."])[0]})
                     self.send_json(200, run_fs_list(config, qs.get("path", ["."])[0]))
@@ -1974,15 +2424,17 @@ def launch_background(flags: dict[str, Any]) -> None:
         print("[fik] Stopped previous session.")
     method = detect_background_method()
     script_path = os.path.abspath(__file__)
-    child_args = [sys.executable, script_path, "start", "--bg-child", "--port", str(flags["port"]), "--home", flags["home"]]
-    if flags["readOnly"]:
-        child_args.append("--read-only")
+    child_args = [
+        sys.executable, script_path, "start", "--bg-child",
+        "--port", str(flags["port"]),
+        "--home", flags["home"],
+        "--max-lifetime", str(flags["maxLifetimeMin"]),
+    ]
+    child_args.append("--read-only" if flags["readOnly"] else "--allow-write")
     if flags["noShell"]:
         child_args.append("--no-shell")
-    if flags["noSudo"]:
-        child_args.append("--no-sudo")
-    if flags["noRoot"]:
-        child_args.append("--no-root")
+    child_args.append("--no-sudo" if flags["noSudo"] else "--allow-sudo")
+    child_args.append("--no-root" if flags["noRoot"] else "--allow-root")
     if flags["noTunnel"]:
         child_args.append("--no-tunnel")
 
@@ -2063,12 +2515,14 @@ def print_banner(state: dict[str, Any]) -> None:
     print(border)
     print(f"Web UI:   {state.get('uiUrl') or state['tunnelUrl'] + '/'}")
     if state.get("uiPassword"):
-        print(f"Password: {state['uiPassword']}  (change it in the Web UI, min 6 chars)")
+        print(f"Password: {state['uiPassword']}  (expires in 5m; must change on first login, min 12 chars)")
     print(f"MCP URL:  {state['mcpUrl']}")
     print(f"API URL:  {state['apiUrl']}")
     print(f"API Key:  {state['apiKey']}")
     print(f"Header:   Authorization: Bearer {state['apiKey']}")
     print(f"Mode:     {state['mode']}  |  Root: {state['home']}")
+    if state.get("expiresAt"):
+        print(f"Expires:  {state['expiresAt']}  (max session lifetime)")
     if state.get("backgroundMode"):
         sess = f": {state['sessionName']}" if state.get("sessionName") else ""
         print(f"Session:  background ({state['backgroundMode']}{sess}) — safe to close terminal")
@@ -2087,10 +2541,14 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
     args = argv[1:]
     command = "start"
     flags: dict[str, Any] = {
-        "readOnly": False,
+        "readOnly": is_running_as_root(),
         "noShell": False,
-        "noSudo": False,
-        "noRoot": False,
+        "noSudo": True,
+        "noRoot": True,
+        "explicitReadOnly": False,
+        "explicitNoSudo": False,
+        "explicitNoRoot": False,
+        "maxLifetimeMin": DEFAULT_MAX_LIFETIME_MIN,
         "noTunnel": False,
         "keepalive": False,
         "background": False,
@@ -2113,12 +2571,24 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
             pass
         elif tok == "--read-only":
             flags["readOnly"] = True
+            flags["explicitReadOnly"] = True
+        elif tok == "--allow-write":
+            if not flags["explicitReadOnly"]:
+                flags["readOnly"] = False
         elif tok == "--no-shell":
             flags["noShell"] = True
         elif tok == "--no-sudo":
             flags["noSudo"] = True
+            flags["explicitNoSudo"] = True
+        elif tok == "--allow-sudo":
+            if not flags["explicitNoSudo"]:
+                flags["noSudo"] = False
         elif tok == "--no-root":
             flags["noRoot"] = True
+            flags["explicitNoRoot"] = True
+        elif tok == "--allow-root":
+            if not flags["explicitNoRoot"]:
+                flags["noRoot"] = False
         elif tok == "--no-tunnel":
             flags["noTunnel"] = True
         elif tok == "--keepalive":
@@ -2129,6 +2599,12 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
             flags["bgChild"] = True
         elif tok == "--show-key":
             flags["showKey"] = True
+        elif tok == "--max-lifetime" and i + 1 < len(args):
+            i += 1
+            m = int(args[i])
+            if m < 1 or m > MAX_LIFETIME_LIMIT_MIN:
+                raise ValueError(f"Invalid --max-lifetime value. Use 1-{MAX_LIFETIME_LIMIT_MIN} minutes.")
+            flags["maxLifetimeMin"] = m
         elif tok in ("-n", "--lines") and i + 1 < len(args):
             i += 1
             n = int(args[i])
@@ -2164,6 +2640,7 @@ def run_serve(flags: dict[str, Any]) -> None:
     if not api_key:
         raise ValueError("Missing API key (expected FIK_API_KEY env or --key flag).")
     ui_password = os.environ.get("FIK_UI_PASSWORD") or generate_ui_password()
+    max_lifetime_sec = parse_max_lifetime_sec(flags)
     config = {
         "apiKey": api_key,
         "uiPassword": ui_password,
@@ -2173,18 +2650,36 @@ def run_serve(flags: dict[str, Any]) -> None:
         "noRoot": flags["noRoot"],
         "home": flags["home"],
     }
-    rt = new_runtime(ui_password)
+    rt = new_runtime(ui_password, parse_startup_code_ttl_sec(), max_lifetime_sec)
     server = ThreadedHTTPServer(("127.0.0.1", flags["port"]), make_handler(config, rt))
     actual_port = server.server_address[1]
     rt["port"] = actual_port
 
-    def _shutdown(_sig: int, _frame: Any) -> None:
-        stop_keepalive_worker(rt)
-        threading.Thread(target=server.shutdown, daemon=True).start()
+    shutdown_once = threading.Event()
 
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
-    sys.stdout.write(json.dumps({"ready": True, "port": actual_port, "pid": os.getpid(), "keyHash": sha256_hex(api_key)}) + "\n")
+    def _do_shutdown(reason: str = "") -> None:
+        if shutdown_once.is_set():
+            return
+        shutdown_once.set()
+        stop_keepalive_worker(rt)
+        if reason:
+            append_audit_log(410, 0, "SYS", "/", reason, "127.0.0.1")
+        st = read_state()
+        if st and st.get("tunnelPid") and st.get("serverPid") == os.getpid():
+            kill_pid(st["tunnelPid"])
+        threading.Thread(target=server.shutdown, daemon=True).start()
+        if reason:
+            time.sleep(0.15)
+            os._exit(0)
+
+    life_timer = threading.Timer(float(max_lifetime_sec), _do_shutdown, args=("max-session-lifetime-expired",))
+    life_timer.daemon = True
+    life_timer.start()
+
+    signal.signal(signal.SIGTERM, lambda _s, _f: _do_shutdown(""))
+    signal.signal(signal.SIGINT, lambda _s, _f: _do_shutdown(""))
+    expires_iso = datetime.fromtimestamp(float(rt["sessionExpiresAt"]), tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    sys.stdout.write(json.dumps({"ready": True, "port": actual_port, "pid": os.getpid(), "keyHash": sha256_hex(api_key), "expiresAt": expires_iso}) + "\n")
     sys.stdout.flush()
     server.serve_forever()
 
@@ -2205,15 +2700,17 @@ def run_start(flags: dict[str, Any]) -> None:
     expected_key_hash = sha256_hex(api_key)
     mode = current_mode_label(flags)
     script_path = os.path.abspath(__file__)
-    child_args = [sys.executable, script_path, "serve", "--port", str(flags["port"]), "--home", flags["home"]]
-    if flags["readOnly"]:
-        child_args.append("--read-only")
+    child_args = [
+        sys.executable, script_path, "serve",
+        "--port", str(flags["port"]),
+        "--home", flags["home"],
+        "--max-lifetime", str(flags["maxLifetimeMin"]),
+    ]
+    child_args.append("--read-only" if flags["readOnly"] else "--allow-write")
     if flags["noShell"]:
         child_args.append("--no-shell")
-    if flags["noSudo"]:
-        child_args.append("--no-sudo")
-    if flags["noRoot"]:
-        child_args.append("--no-root")
+    child_args.append("--no-sudo" if flags["noSudo"] else "--allow-sudo")
+    child_args.append("--no-root" if flags["noRoot"] else "--allow-root")
 
     child_env = os.environ.copy()
     child_env["FIK_API_KEY"] = api_key
@@ -2283,6 +2780,8 @@ def run_start(flags: dict[str, Any]) -> None:
             kill_pid(info["pid"])
             raise
 
+    max_lifetime_sec = parse_max_lifetime_sec(flags)
+    expires_at_iso = str(info.get("expiresAt") or datetime.fromtimestamp(time.time() + max_lifetime_sec, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
     prev_bg = read_bg_status() if flags["bgChild"] else None
     bg_method = prev_bg.get("method") if prev_bg else None
     state = {
@@ -2311,23 +2810,26 @@ def run_start(flags: dict[str, Any]) -> None:
             "noRoot": bool(flags["noRoot"]),
         },
         "startedAt": datetime.now(timezone.utc).isoformat(),
+        "expiresAt": expires_at_iso,
+        "maxLifetimeSec": max_lifetime_sec,
     }
     persisted = dict(state)
     persisted.pop("uiPassword", None)
     write_state(persisted)
+    expires_epoch = time.time() + max_lifetime_sec
     if flags["bgChild"]:
         write_bg_status({"status": "running", "pid": os.getpid(), "method": bg_method, "uiPassword": ui_password})
-        run_keepalive_loop(info["port"], silent=True)
+        run_keepalive_loop(info["port"], silent=True, expires_at=expires_epoch)
         return
     print_banner(state)
     sys.stdout.flush()
     if flags["keepalive"]:
-        print("[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.")
+        print("[fik] Keepalive active (silent ping every 60s, stops at max session lifetime). Press Ctrl+C to return to shell.")
         sys.stdout.flush()
-        run_keepalive_loop(info["port"], silent=False)
+        run_keepalive_loop(info["port"], silent=False, expires_at=expires_epoch)
 
 
-def run_keepalive_loop(port: int, silent: bool = False) -> None:
+def run_keepalive_loop(port: int, silent: bool = False, expires_at: float = 0.0) -> None:
     stopped = False
 
     def _stop(_sig: int, _frame: Any) -> None:
@@ -2339,8 +2841,10 @@ def run_keepalive_loop(port: int, silent: bool = False) -> None:
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
     while not stopped:
+        if expires_at and time.time() >= expires_at:
+            return
         for _ in range(60):
-            if stopped:
+            if stopped or (expires_at and time.time() >= expires_at):
                 return
             time.sleep(1)
         try:
@@ -2556,11 +3060,14 @@ Options:
                           with --background.)
   --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
                           blocks arbitrary shell commands (shell_exec).
-  --no-sudo               Blocks sudo, su, doas, pkexec, and visudo in shell_exec.
-  --no-root               Blocks system paths and root-level commands in shell_exec.
-  --read-only             Inspect-only mode. Allows host info, logs, processes,
-                          cron list, and file list/search/read. Blocks edits,
-                          deletes, cPanel changes, and shell commands.
+  --no-sudo               Block sudo, su, doas, pkexec, and visudo (default: on).
+  --allow-sudo            Explicitly disable --no-sudo at startup.
+  --no-root               Drop OS privileges to nobody when running as root and
+                          block system paths/commands (default: on).
+  --allow-root            Explicitly disable --no-root at startup.
+  --read-only             Inspect-only mode (default when running as root).
+  --allow-write           Explicitly disable default --read-only when running as root.
+  --max-lifetime <mins>   Maximum session lifetime in minutes (1-1440, default 240).
   --port <number>         Bind local server to a fixed port on 127.0.0.1
                           (defaults to an auto-assigned free port).
   --home <dir>            Confine file tools to <dir> (default: $HOME).
@@ -2606,6 +3113,8 @@ def main() -> None:
             sess = f": {state['sessionName']}" if state.get("sessionName") else ""
             print(f"      Session: background ({state['backgroundMode']}{sess})")
         print(f"      Started: {state['startedAt']}")
+        if state.get("expiresAt"):
+            print(f"      Expires: {state['expiresAt']}")
         print(f"      API Key: {state['apiKey']}" if flags["showKey"] else "      API Key: (hidden — pass --show-key to display)")
     else:
         try:

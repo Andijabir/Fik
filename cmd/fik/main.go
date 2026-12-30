@@ -43,10 +43,13 @@ const (
 	maxShellOutput        = 128 * 1024
 	maxSearchFiles        = 2000
 	maxActivityLogs       = 200
-	uiSessionTTL          = 24 * time.Hour
-	uiLoginWindow         = 60 * time.Second
-	uiLoginMaxIPFails     = 5
-	uiLoginMaxGlobalFails = 10
+	uiSessionTTL            = 24 * time.Hour
+	uiMinPasswordLen        = 12
+	uiStartupCodeTTL        = 5 * time.Minute
+	uiLockoutThreshold      = 5
+	uiLockoutResetWindow    = 15 * time.Minute
+	defaultMaxLifetimeMin   = 240
+	maxLifetimeLimitMin     = 1440
 )
 
 var (
@@ -86,20 +89,24 @@ type permissionsState struct {
 }
 
 type flags struct {
-	ReadOnly   bool
-	NoShell    bool
-	NoSudo     bool
-	NoRoot     bool
-	NoTunnel   bool
-	Keepalive  bool
-	Background bool
-	BgChild    bool
-	ShowKey    bool
-	Port       int
-	Home       string
-	Key        string
-	LogTarget  string
-	LogLines   int
+	ReadOnly       bool
+	AllowWrite     bool
+	NoShell        bool
+	NoSudo         bool
+	AllowSudo      bool
+	NoRoot         bool
+	AllowRoot      bool
+	MaxLifetimeMin int
+	NoTunnel       bool
+	Keepalive      bool
+	Background     bool
+	BgChild        bool
+	ShowKey        bool
+	Port           int
+	Home           string
+	Key            string
+	LogTarget      string
+	LogLines       int
 }
 
 type stateFile struct {
@@ -125,11 +132,13 @@ type stateFile struct {
 	APIURL            string            `json:"apiUrl"`
 	APIKey            string            `json:"apiKey"`
 	StartedAt         string            `json:"startedAt"`
+	ExpiresAt         string            `json:"expiresAt,omitempty"`
 }
 
 type uiSession struct {
-	CSRF      string
-	ExpiresAt time.Time
+	CSRF               string
+	ExpiresAt          time.Time
+	MustChangePassword bool
 }
 
 type activityEntry struct {
@@ -145,22 +154,53 @@ type activityEntry struct {
 	IP         string `json:"ip"`
 }
 
+type dropIDs struct {
+	UID  int
+	GID  int
+	User string
+	Home string
+}
+
+type fsWorkerRequest struct {
+	Op            string `json:"op"`
+	Home          string `json:"home"`
+	Rel           string `json:"rel"`
+	Content       string `json:"content,omitempty"`
+	Query         string `json:"query,omitempty"`
+	SearchContent bool   `json:"searchContent,omitempty"`
+	MaxResults    int    `json:"maxResults,omitempty"`
+	Search        string `json:"search,omitempty"`
+	Replace       string `json:"replace,omitempty"`
+	ReplaceAll    bool   `json:"replaceAll,omitempty"`
+	Recursive     bool   `json:"recursive,omitempty"`
+	Lines         int    `json:"lines,omitempty"`
+}
+
+type fsWorkerResponse struct {
+	OK     bool           `json:"ok"`
+	Result map[string]any `json:"result,omitempty"`
+	Error  string         `json:"error,omitempty"`
+}
+
 type runtimeState struct {
-	mu               sync.Mutex
-	cfg              config
-	uiSalt           string
-	uiPassHash       string
-	passwordChanged  bool
-	uiSessions       map[string]uiSession
-	globalLoginFails []time.Time
-	ipLoginFails     map[string][]time.Time
-	activity         []activityEntry
-	kaMode           string
-	kaStop           chan struct{}
-	kaPID            int
-	kaLastPingAt     string
-	kaPingCount      int
-	port             int
+	mu                   sync.Mutex
+	cfg                  config
+	uiSalt               string
+	uiPassHash           string
+	passwordChanged      bool
+	startupCodeExpiresAt time.Time
+	uiSessions           map[string]uiSession
+	authFailCount        int
+	authLockUntil        time.Time
+	authLastFailAt       time.Time
+	sessionExpiresAt     time.Time
+	activity             []activityEntry
+	kaMode               string
+	kaStop               chan struct{}
+	kaPID                int
+	kaLastPingAt         string
+	kaPingCount          int
+	port                 int
 }
 
 func initPaths() {
@@ -343,36 +383,188 @@ func (rt *runtimeState) getUISession(r *http.Request) (string, uiSession, bool) 
 	return c.Value, sess, true
 }
 
-func (rt *runtimeState) checkLoginRateLimitLocked(ip string) int {
+func isRunningAsRoot() bool {
+	return os.Geteuid() == 0
+}
+
+func resolveUnprivilegedIDs() (dropIDs, error) {
+	if u, err := user.Lookup("nobody"); err == nil {
+		uid, errU := strconv.Atoi(u.Uid)
+		gid, errG := strconv.Atoi(u.Gid)
+		if errU == nil && errG == nil && uid > 0 && gid > 0 {
+			home := u.HomeDir
+			if home == "" {
+				home = "/nonexistent"
+			}
+			return dropIDs{UID: uid, GID: gid, User: u.Username, Home: home}, nil
+		}
+	}
+	if data, err := os.ReadFile("/etc/passwd"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "nobody:") {
+				parts := strings.Split(line, ":")
+				if len(parts) >= 6 {
+					uid, errU := strconv.Atoi(parts[2])
+					gid, errG := strconv.Atoi(parts[3])
+					if errU == nil && errG == nil && uid > 0 && gid > 0 {
+						home := parts[5]
+						if home == "" {
+							home = "/nonexistent"
+						}
+						return dropIDs{UID: uid, GID: gid, User: "nobody", Home: home}, nil
+					}
+				}
+			}
+		}
+	}
+	return dropIDs{UID: 65534, GID: 65534, User: "nobody", Home: "/nonexistent"}, nil
+}
+
+func getDropIDsIfNeeded(cfg config) *dropIDs {
+	if !isRunningAsRoot() || !cfg.NoRoot {
+		return nil
+	}
+	ids, err := resolveUnprivilegedIDs()
+	if err != nil {
+		return nil
+	}
+	return &ids
+}
+
+func buildSafeChildEnv(home string, drop *dropIDs) []string {
+	out := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "FIK_API_KEY=") ||
+			strings.HasPrefix(kv, "FIK_UI_PASSWORD=") ||
+			strings.HasPrefix(kv, "HOME=") ||
+			strings.HasPrefix(kv, "USER=") ||
+			strings.HasPrefix(kv, "LOGNAME=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if drop != nil {
+		out = append(out, "HOME="+drop.Home, "USER="+drop.User, "LOGNAME="+drop.User)
+	} else if home != "" {
+		out = append(out, "HOME="+home)
+	}
+	return out
+}
+
+func parseMaxLifetime(f flags) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("FIK_MAX_LIFETIME_SEC")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= maxLifetimeLimitMin*60 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	mins := f.MaxLifetimeMin
+	if mins <= 0 {
+		mins = defaultMaxLifetimeMin
+	}
+	if mins > maxLifetimeLimitMin {
+		mins = maxLifetimeLimitMin
+	}
+	return time.Duration(mins) * time.Minute
+}
+
+func parseStartupCodeTTL() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("FIK_STARTUP_CODE_TTL_SEC")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 86400 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return uiStartupCodeTTL
+}
+
+func runFsOpAsDropped(cfg config, req fsWorkerRequest, drop *dropIDs) (map[string]any, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "__fs-worker")
+	cmd.Stdin = bytes.NewReader(payload)
+	cmd.Env = buildSafeChildEnv(cfg.Home, drop)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{
+			Uid:    uint32(drop.UID),
+			Gid:    uint32(drop.GID),
+			Groups: []uint32{},
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	var resp fsWorkerResponse
+	if jsonErr := json.Unmarshal(stdout.Bytes(), &resp); jsonErr == nil {
+		if !resp.OK {
+			msg := resp.Error
+			if msg == "" {
+				msg = "filesystem operation failed"
+			}
+			return nil, errors.New(msg)
+		}
+		return resp.Result, nil
+	}
+	if runErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return nil, errors.New(msg)
+	}
+	return nil, errors.New("invalid response from privilege-dropped fs worker")
+}
+
+func (rt *runtimeState) checkGlobalLockoutLocked() int {
 	now := time.Now()
-	globalKept := rt.globalLoginFails[:0]
-	for _, t := range rt.globalLoginFails {
-		if now.Sub(t) < uiLoginWindow {
-			globalKept = append(globalKept, t)
+	if !rt.authLockUntil.IsZero() && now.Before(rt.authLockUntil) {
+		rem := int(time.Until(rt.authLockUntil).Seconds() + 0.999)
+		if rem < 1 {
+			rem = 1
 		}
+		return rem
 	}
-	rt.globalLoginFails = globalKept
-	if len(rt.globalLoginFails) >= uiLoginMaxGlobalFails {
-		return 60
-	}
-	list := rt.ipLoginFails[ip]
-	ipKept := list[:0]
-	for _, t := range list {
-		if now.Sub(t) < uiLoginWindow {
-			ipKept = append(ipKept, t)
-		}
-	}
-	rt.ipLoginFails[ip] = ipKept
-	if len(ipKept) >= uiLoginMaxIPFails {
-		return 60
+	if !rt.authLastFailAt.IsZero() && now.Sub(rt.authLastFailAt) > uiLockoutResetWindow {
+		rt.authFailCount = 0
+		rt.authLockUntil = time.Time{}
+		rt.authLastFailAt = time.Time{}
 	}
 	return 0
 }
 
-func (rt *runtimeState) recordLoginFailureLocked(ip string) {
+func (rt *runtimeState) recordGlobalAuthFailureLocked() int {
 	now := time.Now()
-	rt.globalLoginFails = append(rt.globalLoginFails, now)
-	rt.ipLoginFails[ip] = append(rt.ipLoginFails[ip], now)
+	if !rt.authLastFailAt.IsZero() && now.Sub(rt.authLastFailAt) > uiLockoutResetWindow {
+		rt.authFailCount = 0
+	}
+	rt.authFailCount++
+	rt.authLastFailAt = now
+	var lockDur time.Duration
+	if rt.authFailCount >= uiLockoutThreshold*3 {
+		lockDur = 900 * time.Second
+	} else if rt.authFailCount >= uiLockoutThreshold*2 {
+		lockDur = 300 * time.Second
+	} else if rt.authFailCount >= uiLockoutThreshold {
+		lockDur = 60 * time.Second
+	}
+	if lockDur > 0 {
+		rt.authLockUntil = now.Add(lockDur)
+		return int(lockDur.Seconds())
+	}
+	return 0
+}
+
+func (rt *runtimeState) resetGlobalAuthFailuresLocked() {
+	rt.authFailCount = 0
+	rt.authLockUntil = time.Time{}
+	rt.authLastFailAt = time.Time{}
 }
 
 func (rt *runtimeState) snapshotConfig() config {
@@ -537,7 +729,46 @@ func runHostInfo(cfg config) map[string]any {
 	}
 }
 
+func runFsWorker() error {
+	if isRunningAsRoot() {
+		return errors.New("refusing to run fs worker as root")
+	}
+	var req fsWorkerRequest
+	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
+		return err
+	}
+	cfg := config{Home: req.Home, NoRoot: true}
+	var res map[string]any
+	var err error
+	switch req.Op {
+	case "fs_list":
+		res, err = runFsList(cfg, req.Rel)
+	case "fs_read":
+		res, err = runFsRead(cfg, req.Rel)
+	case "fs_write":
+		res, err = runFsWrite(cfg, req.Rel, req.Content)
+	case "fs_search":
+		res, err = runFsSearch(cfg, req.Query, req.Rel, req.SearchContent, req.MaxResults)
+	case "fs_patch":
+		res, err = runFsPatch(cfg, req.Rel, req.Search, req.Replace, req.ReplaceAll)
+	case "fs_delete":
+		res, err = runFsDelete(cfg, req.Rel, req.Recursive)
+	case "log_tail":
+		res, err = runLogTail(cfg, req.Rel, req.Lines)
+	default:
+		err = fmt.Errorf("unknown fs worker op: %s", req.Op)
+	}
+	resp := fsWorkerResponse{OK: err == nil, Result: res}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return json.NewEncoder(os.Stdout).Encode(resp)
+}
+
 func runFsList(cfg config, rel string) (map[string]any, error) {
+	if drop := getDropIDsIfNeeded(cfg); drop != nil {
+		return runFsOpAsDropped(cfg, fsWorkerRequest{Op: "fs_list", Home: cfg.Home, Rel: rel}, drop)
+	}
 	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
 	if err != nil {
 		return nil, err
@@ -573,6 +804,9 @@ func runFsRead(cfg config, rel string) (map[string]any, error) {
 	if strings.TrimSpace(rel) == "" {
 		return nil, errors.New(`missing required "path" string`)
 	}
+	if drop := getDropIDsIfNeeded(cfg); drop != nil {
+		return runFsOpAsDropped(cfg, fsWorkerRequest{Op: "fs_read", Home: cfg.Home, Rel: rel}, drop)
+	}
 	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
 	if err != nil {
 		return nil, err
@@ -605,6 +839,9 @@ func runFsWrite(cfg config, rel, content string) (map[string]any, error) {
 	if len(content) > maxBodyBytes {
 		return nil, errors.New("content exceeds 1 MB write limit")
 	}
+	if drop := getDropIDsIfNeeded(cfg); drop != nil {
+		return runFsOpAsDropped(cfg, fsWorkerRequest{Op: "fs_write", Home: cfg.Home, Rel: rel, Content: content}, drop)
+	}
 	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
 	if err != nil {
 		return nil, err
@@ -629,6 +866,9 @@ func runFsSearch(cfg config, query, rel string, searchContent bool, maxResults i
 	}
 	if maxResults > 200 {
 		maxResults = 200
+	}
+	if drop := getDropIDsIfNeeded(cfg); drop != nil {
+		return runFsOpAsDropped(cfg, fsWorkerRequest{Op: "fs_search", Home: cfg.Home, Query: query, Rel: rel, SearchContent: searchContent, MaxResults: maxResults}, drop)
 	}
 	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
 	if err != nil {
@@ -738,6 +978,9 @@ func runFsPatch(cfg config, rel, search, replace string, replaceAll bool) (map[s
 	if search == "" {
 		return nil, errors.New(`missing required non-empty "search" string`)
 	}
+	if drop := getDropIDsIfNeeded(cfg); drop != nil {
+		return runFsOpAsDropped(cfg, fsWorkerRequest{Op: "fs_patch", Home: cfg.Home, Rel: rel, Search: search, Replace: replace, ReplaceAll: replaceAll}, drop)
+	}
 	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
 	if err != nil {
 		return nil, err
@@ -801,11 +1044,17 @@ func runLogTail(cfg config, source string, lines int) (map[string]any, error) {
 	target := ""
 	label := key
 	if p, ok := shortcuts[key]; ok {
+		if getDropIDsIfNeeded(cfg) != nil {
+			return nil, errors.New("Internal fik log shortcuts are blocked when running as root with noRoot enabled.")
+		}
 		target = p
 		if _, err := os.Stat(target); err != nil {
 			return map[string]any{"source": label, "lines": lines, "exists": false, "content": ""}, nil
 		}
 	} else {
+		if drop := getDropIDsIfNeeded(cfg); drop != nil {
+			return runFsOpAsDropped(cfg, fsWorkerRequest{Op: "log_tail", Home: cfg.Home, Rel: key, Lines: lines}, drop)
+		}
 		realRoot, t, err := resolveConfinedPath(cfg.Home, key)
 		if err != nil {
 			return nil, err
@@ -847,9 +1096,12 @@ func runLogTail(cfg config, source string, lines int) (map[string]any, error) {
 	return map[string]any{"source": label, "lines": lines, "exists": true, "content": strings.Join(all, "\n")}, nil
 }
 
-func runProcList() map[string]any {
+func runProcList(cfg config) map[string]any {
+	drop := getDropIDsIfNeeded(cfg)
 	username := ""
-	if u, err := user.Current(); err == nil {
+	if drop != nil {
+		username = drop.User
+	} else if u, err := user.Current(); err == nil {
 		username = u.Username
 	}
 	args := []string{"-o", "pid=,pcpu=,pmem=,args="}
@@ -858,7 +1110,18 @@ func runProcList() map[string]any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, "ps", args...).Output()
+	cmd := exec.CommandContext(ctx, "ps", args...)
+	cmd.Env = buildSafeChildEnv(cfg.Home, drop)
+	if drop != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{
+				Uid:    uint32(drop.UID),
+				Gid:    uint32(drop.GID),
+				Groups: []uint32{},
+			},
+		}
+	}
+	out, _ := cmd.Output()
 	processes := []map[string]any{}
 	for _, rawLine := range strings.Split(string(out), "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -888,13 +1151,24 @@ func runProcList() map[string]any {
 	return map[string]any{"user": username, "count": len(processes), "processes": processes}
 }
 
-func runCronList() (map[string]any, error) {
+func runCronList(cfg config) (map[string]any, error) {
 	if _, err := exec.LookPath("crontab"); err != nil {
 		return map[string]any{"entries": []string{}, "note": "crontab command is not available on this host."}, nil
 	}
+	drop := getDropIDsIfNeeded(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "crontab", "-l")
+	cmd.Env = buildSafeChildEnv(cfg.Home, drop)
+	if drop != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{
+				Uid:    uint32(drop.UID),
+				Gid:    uint32(drop.GID),
+				Groups: []uint32{},
+			},
+		}
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -924,6 +1198,9 @@ func runFsDelete(cfg config, rel string, recursive bool) (map[string]any, error)
 	}
 	if strings.TrimSpace(rel) == "" {
 		return nil, errors.New(`missing required "path" string`)
+	}
+	if drop := getDropIDsIfNeeded(cfg); drop != nil {
+		return runFsOpAsDropped(cfg, fsWorkerRequest{Op: "fs_delete", Home: cfg.Home, Rel: rel, Recursive: recursive}, drop)
 	}
 	realRoot, target, err := resolveConfinedPath(cfg.Home, rel)
 	if err != nil {
@@ -965,10 +1242,21 @@ func runCpanelUapi(cfg config, mod, fn string, args map[string]any) (map[string]
 		}
 		argv = append(argv, fmt.Sprintf("%s=%v", k, v))
 	}
+	drop := getDropIDsIfNeeded(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, uapiBin, argv...)
 	cmd.Dir = cfg.Home
+	cmd.Env = buildSafeChildEnv(cfg.Home, drop)
+	if drop != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{
+				Uid:    uint32(drop.UID),
+				Gid:    uint32(drop.GID),
+				Groups: []uint32{},
+			},
+		}
+	}
 	out, err := cmd.Output()
 	var parsed any
 	if json.Unmarshal(out, &parsed) != nil {
@@ -1003,11 +1291,21 @@ func runShellExec(cfg config, command, relCwd string, timeoutMs float64) (map[st
 	if timeoutMs > 60000 {
 		timeoutMs = 60000
 	}
+	drop := getDropIDsIfNeeded(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), "HOME="+cfg.Home)
+	cmd.Env = buildSafeChildEnv(cfg.Home, drop)
+	if drop != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{
+				Uid:    uint32(drop.UID),
+				Gid:    uint32(drop.GID),
+				Groups: []uint32{},
+			},
+		}
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -1050,9 +1348,9 @@ func executeTool(cfg config, name string, args map[string]any) (any, error) {
 		lines, _ := args["lines"].(float64)
 		return runLogTail(cfg, str("path"), int(lines))
 	case "proc_list":
-		return runProcList(), nil
+		return runProcList(cfg), nil
 	case "cron_list":
-		return runCronList()
+		return runCronList(cfg)
 	case "fs_list":
 		return runFsList(cfg, str("path"))
 	case "fs_search":
@@ -1218,11 +1516,11 @@ func renderWebUIHTML() string {
 <div class="wrap">
   <div id="login-view" class="card login-box">
     <h1>fik Control Panel</h1>
-    <p class="muted">Enter the 6-digit password printed in your terminal when fik started (or your updated password).</p>
+    <p class="muted">Enter the temporary 6-digit startup code printed in your terminal (expires after 5 minutes) or your custom password.</p>
     <form id="login-form" style="margin-top:14px">
       <div class="field">
         <label for="login-pass">Password</label>
-        <input id="login-pass" type="password" autocomplete="current-password" placeholder="6-digit password" required />
+        <input id="login-pass" type="password" autocomplete="current-password" placeholder="Startup code or password" required />
       </div>
       <button class="primary" type="submit" style="width:100%">Unlock</button>
       <div id="login-msg" class="msg err"></div>
@@ -1241,46 +1539,47 @@ func renderWebUIHTML() string {
       </div>
     </div>
 
-    <div id="pw-warn" class="warn hidden">You are still using the temporary 6-digit startup password. Change it below to a custom password (minimum 6 characters).</div>
+    <div id="pw-warn" class="warn hidden">Password change required before accessing controls or logs. Choose a password of at least 12 characters.</div>
 
     <div class="grid">
-      <div class="card">
+      <div id="perm-card" class="card">
         <h2>Agent Permissions</h2>
         <p class="muted">Applied immediately to incoming MCP and REST API requests.</p>
         <div style="margin-top:8px">
           <label class="row"><span><span class="row-title">Read-only</span><span class="row-sub">Block file edits, deletes, cPanel changes, and shell</span></span><input id="perm-readOnly" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No shell</span><span class="row-sub">Disable shell_exec completely</span></span><input id="perm-noShell" type="checkbox" /></label>
           <label class="row"><span><span class="row-title">No sudo</span><span class="row-sub">Block sudo, su, doas, pkexec, and visudo</span></span><input id="perm-noSudo" type="checkbox" /></label>
-          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Block system paths and root-level commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
+          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Drop OS privileges to nobody when running as root and block root paths/commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
         </div>
         <div id="perm-msg" class="msg"></div>
       </div>
 
       <div class="card">
-        <h2>Keepalive / Background</h2>
-        <p class="muted">Choose how to keep the local service active between commands.</p>
-        <div class="btns" style="margin-top:12px" id="ka-buttons">
-          <button type="button" data-ka="off">Off</button>
-          <button type="button" data-ka="ping">Ping (60s)</button>
-          <button type="button" data-ka="tmux">tmux</button>
-          <button type="button" data-ka="screen">screen</button>
-          <button type="button" data-ka="nohup">nohup</button>
+        <div id="ka-section">
+          <h2>Keepalive / Background</h2>
+          <p class="muted">Keeps the service active until the maximum session lifetime expires.</p>
+          <div class="btns" style="margin-top:12px" id="ka-buttons">
+            <button type="button" data-ka="off">Off</button>
+            <button type="button" data-ka="ping">Ping (60s)</button>
+            <button type="button" data-ka="tmux">tmux</button>
+            <button type="button" data-ka="screen">screen</button>
+            <button type="button" data-ka="nohup">nohup</button>
+          </div>
+          <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
+          <div id="ka-msg" class="msg"></div>
+          <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         </div>
-        <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
-        <div id="ka-msg" class="msg"></div>
-
-        <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
         <h2>Change Password</h2>
         <form id="pw-form">
           <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required /></div>
-          <div class="field"><label for="pw-new">New password (min 6 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="6" required /></div>
+          <div class="field"><label for="pw-new">New password (min 12 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="12" required /></div>
           <button class="primary" type="submit">Update password</button>
           <div id="pw-msg" class="msg"></div>
         </form>
       </div>
     </div>
 
-    <div class="card">
+    <div id="logs-card" class="card">
       <div class="top" style="margin-bottom:10px">
         <div>
           <h2 style="margin:0">Incoming Requests &amp; Commands</h2>
@@ -1336,11 +1635,18 @@ func renderWebUIHTML() string {
 
   function showApp(state) {
     csrf = state.csrf || csrf;
+    const mustChange = !!state.mustChangePassword;
     $('login-view').classList.add('hidden');
     $('app-view').classList.remove('hidden');
     $('title').textContent = 'fik v' + state.version + ' — ' + state.mode;
-    $('meta').textContent = 'Root: ' + state.home + '  |  MCP: ' + (state.mcpUrl || '/mcp');
-    $('pw-warn').classList.toggle('hidden', !!state.passwordChanged);
+    const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
+    if (state.privilegesDropped) metaParts.push('OS privileges: nobody');
+    if (state.expiresAt) metaParts.push('Session expires: ' + state.expiresAt);
+    $('meta').textContent = metaParts.join('  |  ');
+    $('pw-warn').classList.toggle('hidden', !mustChange);
+    $('perm-card').classList.toggle('hidden', mustChange);
+    $('ka-section').classList.toggle('hidden', mustChange);
+    $('logs-card').classList.toggle('hidden', mustChange);
     for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
       $('perm-' + k).checked = !!state.permissions[k];
     }
@@ -1358,9 +1664,13 @@ func renderWebUIHTML() string {
     if (ka.pid) parts.push('Worker PID: ' + ka.pid);
     if (ka.lastPingAt) parts.push('Last ping: ' + ka.lastPingAt);
     if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push('Pings: ' + ka.pingCount);
+    if (typeof state.remainingSec === 'number') parts.push('Session left: ' + Math.max(0, Math.floor(state.remainingSec / 60)) + 'm');
     $('ka-status').textContent = parts.join('  |  ');
-    if (!timer && $('auto-refresh').checked) {
+    if (!mustChange && !timer && $('auto-refresh').checked) {
       timer = setInterval(() => { loadLogs(); }, 3000);
+    } else if (mustChange && timer) {
+      clearInterval(timer);
+      timer = null;
     }
   }
 
@@ -1426,7 +1736,7 @@ func renderWebUIHTML() string {
     $('login-pass').value = '';
     csrf = r.data.csrf || '';
     await loadState();
-    await loadLogs();
+    if (!r.data.mustChangePassword) await loadLogs();
   });
 
   $('logout-btn').addEventListener('click', async () => {
@@ -1472,7 +1782,7 @@ func renderWebUIHTML() string {
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
-    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
+    if (nw.length < 12) { setMsg('pw-msg', 'New password must be at least 12 characters.', true); return; }
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';
@@ -1480,6 +1790,7 @@ func renderWebUIHTML() string {
     csrf = r.data.csrf || csrf;
     setMsg('pw-msg', 'Password updated.', false);
     await loadState();
+    await loadLogs();
   });
 
   loadState().then((ok) => { if (ok) loadLogs(); });
@@ -1656,12 +1967,14 @@ func (rt *runtimeState) applyKeepaliveMode(port int, mode string) error {
 	return nil
 }
 
-func (rt *runtimeState) buildUIStatePayload(csrf string) map[string]any {
+func (rt *runtimeState) buildUIStatePayload(csrf string, mustChangePassword bool) map[string]any {
 	st := readState()
 	avail := detectKeepaliveTools()
 	rt.mu.Lock()
 	cfg := rt.cfg
 	pwChanged := rt.passwordChanged
+	startupExp := rt.startupCodeExpiresAt
+	sessExp := rt.sessionExpiresAt
 	kaMode := rt.kaMode
 	kaPID := rt.kaPID
 	kaLast := rt.kaLastPingAt
@@ -1675,6 +1988,19 @@ func (rt *runtimeState) buildUIStatePayload(csrf string) map[string]any {
 	var lastOut any
 	if kaLast != "" {
 		lastOut = kaLast
+	}
+	var startupExpOut any
+	if !pwChanged && !startupExp.IsZero() {
+		startupExpOut = startupExp.UTC().Format(time.RFC3339)
+	}
+	expiresAt := ""
+	remainingSec := 0
+	if !sessExp.IsZero() {
+		expiresAt = sessExp.UTC().Format(time.RFC3339)
+		rem := int(time.Until(sessExp).Seconds())
+		if rem > 0 {
+			remainingSec = rem
+		}
 	}
 	mcpURL := ""
 	apiURL := ""
@@ -1694,7 +2020,14 @@ func (rt *runtimeState) buildUIStatePayload(csrf string) map[string]any {
 			"noSudo":   cfg.NoSudo,
 			"noRoot":   cfg.NoRoot,
 		},
-		"passwordChanged": pwChanged,
+		"runningAsRoot":        isRunningAsRoot(),
+		"privilegesDropped":    isRunningAsRoot() && cfg.NoRoot,
+		"passwordChanged":      pwChanged,
+		"mustChangePassword":   mustChangePassword,
+		"minPasswordLength":    uiMinPasswordLen,
+		"startupCodeExpiresAt": startupExpOut,
+		"expiresAt":            expiresAt,
+		"remainingSec":         remainingSec,
 		"keepalive": map[string]any{
 			"mode":       kaMode,
 			"pid":        pidOut,
@@ -2085,18 +2418,24 @@ func launchBackground(f flags) error {
 	if err != nil {
 		return err
 	}
-	childArgs := []string{exe, "start", "--bg-child", "--port", strconv.Itoa(f.Port), "--home", f.Home}
+	childArgs := []string{exe, "start", "--bg-child", "--port", strconv.Itoa(f.Port), "--home", f.Home, "--max-lifetime", strconv.Itoa(f.MaxLifetimeMin)}
 	if f.ReadOnly {
 		childArgs = append(childArgs, "--read-only")
+	} else if f.AllowWrite {
+		childArgs = append(childArgs, "--allow-write")
 	}
 	if f.NoShell {
 		childArgs = append(childArgs, "--no-shell")
 	}
 	if f.NoSudo {
 		childArgs = append(childArgs, "--no-sudo")
+	} else if f.AllowSudo {
+		childArgs = append(childArgs, "--allow-sudo")
 	}
 	if f.NoRoot {
 		childArgs = append(childArgs, "--no-root")
+	} else if f.AllowRoot {
+		childArgs = append(childArgs, "--allow-root")
 	}
 	if f.NoTunnel {
 		childArgs = append(childArgs, "--no-tunnel")
@@ -2212,13 +2551,16 @@ func printBanner(st stateFile) {
 	}
 	fmt.Printf("Web UI:   %s\n", uiURL)
 	if st.UIPassword != "" {
-		fmt.Printf("Password: %s  (change it in the Web UI, min 6 chars)\n", st.UIPassword)
+		fmt.Printf("Password: %s  (expires in 5m; forced change on first login, min %d chars)\n", st.UIPassword, uiMinPasswordLen)
 	}
 	fmt.Printf("MCP URL:  %s\n", st.MCPURL)
 	fmt.Printf("API URL:  %s\n", st.APIURL)
 	fmt.Printf("API Key:  %s\n", st.APIKey)
 	fmt.Printf("Header:   Authorization: Bearer %s\n", st.APIKey)
 	fmt.Printf("Mode:     %s  |  Root: %s\n", st.Mode, st.Home)
+	if st.ExpiresAt != "" {
+		fmt.Printf("Expires:  %s\n", st.ExpiresAt)
+	}
 	if st.BackgroundMode != "" {
 		sess := ""
 		if st.SessionName != "" {
@@ -2301,7 +2643,7 @@ func appendAuditLog(status int, durationMs int64, method, pathname, detail, ip s
 func parseArgs(argv []string) (string, flags, error) {
 	home, _ := os.UserHomeDir()
 	cmd := "start"
-	f := flags{Home: home, LogTarget: "audit", LogLines: 50}
+	f := flags{Home: home, LogTarget: "audit", LogLines: 50, MaxLifetimeMin: defaultMaxLifetimeMin}
 	for i := 1; i < len(argv); i++ {
 		tok := argv[i]
 		switch tok {
@@ -2315,12 +2657,28 @@ func parseArgs(argv []string) (string, flags, error) {
 			}
 		case "--read-only":
 			f.ReadOnly = true
+		case "--allow-write":
+			f.AllowWrite = true
 		case "--no-shell":
 			f.NoShell = true
 		case "--no-sudo":
 			f.NoSudo = true
+		case "--allow-sudo":
+			f.AllowSudo = true
 		case "--no-root":
 			f.NoRoot = true
+		case "--allow-root":
+			f.AllowRoot = true
+		case "--max-lifetime":
+			if i+1 >= len(argv) {
+				return "", f, errors.New("missing value for --max-lifetime")
+			}
+			i++
+			mins, err := strconv.Atoi(argv[i])
+			if err != nil || mins < 1 || mins > maxLifetimeLimitMin {
+				return "", f, fmt.Errorf("invalid --max-lifetime value (use 1-%d minutes)", maxLifetimeLimitMin)
+			}
+			f.MaxLifetimeMin = mins
 		case "--no-tunnel":
 			f.NoTunnel = true
 		case "--keepalive":
@@ -2372,6 +2730,31 @@ func parseArgs(argv []string) (string, flags, error) {
 			return "", f, fmt.Errorf("unknown argument: %s", tok)
 		}
 	}
+	// Fail-closed defaults: noSudo and noRoot default on; readOnly defaults on when root.
+	explicitReadOnly := f.ReadOnly
+	explicitNoSudo := f.NoSudo
+	explicitNoRoot := f.NoRoot
+	if explicitReadOnly {
+		f.ReadOnly = true
+	} else if f.AllowWrite {
+		f.ReadOnly = false
+	} else {
+		f.ReadOnly = isRunningAsRoot()
+	}
+	if explicitNoSudo {
+		f.NoSudo = true
+	} else if f.AllowSudo {
+		f.NoSudo = false
+	} else {
+		f.NoSudo = true
+	}
+	if explicitNoRoot {
+		f.NoRoot = true
+	} else if f.AllowRoot {
+		f.NoRoot = false
+	} else {
+		f.NoRoot = true
+	}
 	return cmd, f, nil
 }
 
@@ -2389,14 +2772,18 @@ func runServe(f flags) error {
 		uiPassword = generateUIPassword()
 	}
 	salt := randomHex(16)
+	maxLifetime := parseMaxLifetime(f)
+	sessionExpiresAt := time.Now().Add(maxLifetime)
+	startupCodeExpiresAt := time.Now().Add(parseStartupCodeTTL())
 	rt := &runtimeState{
-		cfg:          config{APIKey: apiKey, ReadOnly: f.ReadOnly, NoShell: f.NoShell, NoSudo: f.NoSudo, NoRoot: f.NoRoot, Home: f.Home},
-		uiSalt:       salt,
-		uiPassHash:   hashUIPassword(salt, uiPassword),
-		uiSessions:   map[string]uiSession{},
-		ipLoginFails: map[string][]time.Time{},
-		activity:     []activityEntry{},
-		kaMode:       "off",
+		cfg:                  config{APIKey: apiKey, ReadOnly: f.ReadOnly, NoShell: f.NoShell, NoSudo: f.NoSudo, NoRoot: f.NoRoot, Home: f.Home},
+		uiSalt:               salt,
+		uiPassHash:           hashUIPassword(salt, uiPassword),
+		startupCodeExpiresAt: startupCodeExpiresAt,
+		uiSessions:           map[string]uiSession{},
+		sessionExpiresAt:     sessionExpiresAt,
+		activity:             []activityEntry{},
+		kaMode:               "off",
 	}
 
 	mux := http.NewServeMux()
@@ -2441,6 +2828,10 @@ func runServe(f flags) error {
 			})
 		}()
 
+		if !rt.sessionExpiresAt.IsZero() && !time.Now().Before(rt.sessionExpiresAt) {
+			sendJSON(w, 410, map[string]any{"error": "Session expired (maximum lifetime reached). Run start fik for a new session."})
+			return
+		}
 		if pathname == "/health" && r.Method == http.MethodGet {
 			sendJSON(w, 200, map[string]any{"ok": true, "service": "fik"})
 			return
@@ -2450,13 +2841,18 @@ func runServe(f flags) error {
 			return
 		}
 		if strings.HasPrefix(pathname, "/ui/api/") {
+			cfgNowForUI := rt.snapshotConfig()
+			if verifyBearer(r, cfgNowForUI.APIKey) {
+				sendJSON(w, 403, map[string]any{"error": "Agent API key cannot access Web UI controls or change password."})
+				return
+			}
 			if pathname == "/ui/api/login" && r.Method == http.MethodPost {
 				rt.mu.Lock()
-				retryAfter := rt.checkLoginRateLimitLocked(ip)
+				retryAfter := rt.checkGlobalLockoutLocked()
 				if retryAfter > 0 {
 					rt.mu.Unlock()
 					w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-					sendJSON(w, 429, map[string]any{"error": "Too many failed attempts. Try again in 60 seconds."})
+					sendJSON(w, 429, map[string]any{"error": fmt.Sprintf("Too many failed attempts. Locked for %d seconds.", retryAfter)})
 					return
 				}
 				rt.mu.Unlock()
@@ -2467,24 +2863,35 @@ func runServe(f flags) error {
 				}
 				pw, _ := body["password"].(string)
 				rt.mu.Lock()
-				if !rt.verifyUIPasswordLocked(pw) {
-					rt.recordLoginFailureLocked(ip)
+				if !rt.passwordChanged && !rt.startupCodeExpiresAt.IsZero() && time.Now().After(rt.startupCodeExpiresAt) {
 					rt.mu.Unlock()
+					sendJSON(w, 401, map[string]any{"error": "Startup password expired. Run start fik again to generate a new code."})
+					return
+				}
+				if !rt.verifyUIPasswordLocked(pw) {
+					lockSec := rt.recordGlobalAuthFailureLocked()
+					rt.mu.Unlock()
+					if lockSec > 0 {
+						w.Header().Set("Retry-After", strconv.Itoa(lockSec))
+						sendJSON(w, 429, map[string]any{"error": fmt.Sprintf("Too many failed attempts. Locked for %d seconds.", lockSec)})
+						return
+					}
 					sendJSON(w, 401, map[string]any{"error": "Invalid password."})
 					return
 				}
-				delete(rt.ipLoginFails, ip)
+				rt.resetGlobalAuthFailuresLocked()
 				token := randomHex(32)
 				csrf := randomHex(24)
-				rt.uiSessions[token] = uiSession{CSRF: csrf, ExpiresAt: time.Now().Add(uiSessionTTL)}
 				pwChanged := rt.passwordChanged
+				mustChange := !pwChanged
+				rt.uiSessions[token] = uiSession{CSRF: csrf, ExpiresAt: time.Now().Add(uiSessionTTL), MustChangePassword: mustChange}
 				rt.mu.Unlock()
 				cookie := fmt.Sprintf("fik_ui=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400", token)
 				if isHTTPSRequest(r) {
 					cookie += "; Secure"
 				}
 				w.Header().Set("Set-Cookie", cookie)
-				sendJSON(w, 200, map[string]any{"ok": true, "csrf": csrf, "passwordChanged": pwChanged})
+				sendJSON(w, 200, map[string]any{"ok": true, "csrf": csrf, "passwordChanged": pwChanged, "mustChangePassword": mustChange})
 				return
 			}
 
@@ -2499,6 +2906,10 @@ func runServe(f flags) error {
 					return
 				}
 			}
+			if sess.MustChangePassword && pathname != "/ui/api/state" && pathname != "/ui/api/password" && pathname != "/ui/api/logout" {
+				sendJSON(w, 403, map[string]any{"error": "Password change required before accessing controls or logs."})
+				return
+			}
 			switch {
 			case pathname == "/ui/api/logout" && r.Method == http.MethodPost:
 				rt.mu.Lock()
@@ -2511,7 +2922,7 @@ func runServe(f flags) error {
 				w.Header().Set("Set-Cookie", cookie)
 				sendJSON(w, 200, map[string]any{"ok": true})
 			case pathname == "/ui/api/state" && r.Method == http.MethodGet:
-				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF))
+				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF, sess.MustChangePassword))
 			case pathname == "/ui/api/logs" && r.Method == http.MethodGet:
 				limit := 100
 				if raw := r.URL.Query().Get("limit"); raw != "" {
@@ -2564,8 +2975,17 @@ func runServe(f flags) error {
 					}
 					_ = writeState(*st)
 				}
-				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF))
+				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF, sess.MustChangePassword))
 			case pathname == "/ui/api/password" && r.Method == http.MethodPost:
+				rt.mu.Lock()
+				retryAfter := rt.checkGlobalLockoutLocked()
+				if retryAfter > 0 {
+					rt.mu.Unlock()
+					w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+					sendJSON(w, 429, map[string]any{"error": fmt.Sprintf("Too many failed attempts. Locked for %d seconds.", retryAfter)})
+					return
+				}
+				rt.mu.Unlock()
 				body, bErr := readJSONBody(r)
 				if bErr != nil {
 					sendJSON(w, 400, map[string]any{"error": bErr.Error()})
@@ -2575,29 +2995,37 @@ func runServe(f flags) error {
 				nextPw, _ := body["newPassword"].(string)
 				rt.mu.Lock()
 				if !rt.verifyUIPasswordLocked(currPw) {
+					lockSec := rt.recordGlobalAuthFailureLocked()
 					rt.mu.Unlock()
+					if lockSec > 0 {
+						w.Header().Set("Retry-After", strconv.Itoa(lockSec))
+						sendJSON(w, 429, map[string]any{"error": fmt.Sprintf("Too many failed attempts. Locked for %d seconds.", lockSec)})
+						return
+					}
 					sendJSON(w, 401, map[string]any{"error": "Current password is incorrect."})
 					return
 				}
-				if len(nextPw) < 6 || len(nextPw) > 128 {
+				if len(nextPw) < uiMinPasswordLen || len(nextPw) > 128 {
 					rt.mu.Unlock()
-					sendJSON(w, 400, map[string]any{"error": "New password must be 6-128 characters."})
+					sendJSON(w, 400, map[string]any{"error": fmt.Sprintf("New password must be %d-128 characters.", uiMinPasswordLen)})
 					return
 				}
+				rt.resetGlobalAuthFailuresLocked()
 				newSalt := randomHex(16)
 				rt.uiSalt = newSalt
 				rt.uiPassHash = hashUIPassword(newSalt, nextPw)
 				rt.passwordChanged = true
+				rt.startupCodeExpiresAt = time.Time{}
 				newCSRF := randomHex(24)
 				rt.uiSessions = map[string]uiSession{
-					sessToken: {CSRF: newCSRF, ExpiresAt: time.Now().Add(uiSessionTTL)},
+					sessToken: {CSRF: newCSRF, ExpiresAt: time.Now().Add(uiSessionTTL), MustChangePassword: false},
 				}
 				rt.mu.Unlock()
 				if st := readState(); st != nil {
 					st.UIPasswordChanged = true
 					_ = writeState(*st)
 				}
-				sendJSON(w, 200, map[string]any{"ok": true, "csrf": newCSRF})
+				sendJSON(w, 200, map[string]any{"ok": true, "csrf": newCSRF, "mustChangePassword": false})
 			case pathname == "/ui/api/keepalive" && r.Method == http.MethodPost:
 				body, bErr := readJSONBody(r)
 				if bErr != nil {
@@ -2615,7 +3043,7 @@ func runServe(f flags) error {
 					sendJSON(w, 400, map[string]any{"error": err.Error()})
 					return
 				}
-				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF))
+				sendJSON(w, 200, rt.buildUIStatePayload(sess.CSRF, sess.MustChangePassword))
 			default:
 				sendJSON(w, 404, map[string]any{"error": "Not found."})
 			}
@@ -2701,9 +3129,9 @@ func runServe(f flags) error {
 			cmdSummary = summarizeCommandDetail(pathname, map[string]any{"path": p})
 			out, err = runLogTail(cfg, p, ln)
 		case pathname == "/api/v1/proc/list" && r.Method == http.MethodGet:
-			out = runProcList()
+			out = runProcList(cfg)
 		case pathname == "/api/v1/cron/list" && r.Method == http.MethodGet:
-			out, err = runCronList()
+			out, err = runCronList(cfg)
 		case pathname == "/api/v1/fs/list" && r.Method == http.MethodGet:
 			p := r.URL.Query().Get("path")
 			if p == "" {
@@ -2810,7 +3238,21 @@ func runServe(f flags) error {
 		_ = ln.Close()
 		os.Exit(0)
 	}()
-	ready, _ := json.Marshal(map[string]any{"ready": true, "port": actualPort, "pid": os.Getpid(), "keyHash": sha256Hex(apiKey)})
+	go func() {
+		wait := time.Until(sessionExpiresAt)
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			<-timer.C
+		}
+		rt.stopKeepaliveWorker()
+		appendAuditLog(410, 0, "SYS", "/", "max-session-lifetime-expired", "127.0.0.1")
+		if st := readState(); st != nil && st.ServerPID == os.Getpid() && st.TunnelPID > 0 {
+			killPID(st.TunnelPID)
+		}
+		_ = ln.Close()
+		os.Exit(0)
+	}()
+	ready, _ := json.Marshal(map[string]any{"ready": true, "port": actualPort, "pid": os.Getpid(), "keyHash": sha256Hex(apiKey), "expiresAt": sessionExpiresAt.UTC().Format(time.RFC3339)})
 	fmt.Println(string(ready))
 	return http.Serve(ln, mux)
 }
@@ -2835,18 +3277,26 @@ func runStart(f flags) error {
 	if err != nil {
 		return err
 	}
-	args := []string{"serve", "--port", strconv.Itoa(f.Port), "--home", f.Home}
+	maxLifetime := parseMaxLifetime(f)
+	sessionExpiresAt := time.Now().Add(maxLifetime)
+	args := []string{"serve", "--port", strconv.Itoa(f.Port), "--home", f.Home, "--max-lifetime", strconv.Itoa(f.MaxLifetimeMin)}
 	if f.ReadOnly {
 		args = append(args, "--read-only")
+	} else if f.AllowWrite {
+		args = append(args, "--allow-write")
 	}
 	if f.NoShell {
 		args = append(args, "--no-shell")
 	}
 	if f.NoSudo {
 		args = append(args, "--no-sudo")
+	} else if f.AllowSudo {
+		args = append(args, "--allow-sudo")
 	}
 	if f.NoRoot {
 		args = append(args, "--no-root")
+	} else if f.AllowRoot {
+		args = append(args, "--allow-root")
 	}
 	srvLogFile, err := os.OpenFile(serverLogFilePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -2986,6 +3436,7 @@ func runStart(f flags) error {
 		APIURL:    tunnelURL + "/api/v1",
 		APIKey:    apiKey,
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
+		ExpiresAt: sessionExpiresAt.UTC().Format(time.RFC3339),
 	}
 	if err := writeState(st); err != nil {
 		killPID(tunnelPID)
@@ -2994,20 +3445,20 @@ func runStart(f flags) error {
 	}
 	if f.BgChild {
 		writeBgStatus(bgStatus{Status: "running", PID: os.Getpid(), Method: bgMethod, UIPassword: uiPassword})
-		runKeepaliveLoop(info.Port, true)
+		runKeepaliveLoop(info.Port, sessionExpiresAt, true)
 		return nil
 	}
 	display := st
 	display.UIPassword = uiPassword
 	printBanner(display)
 	if f.Keepalive {
-		fmt.Println("[fik] Keepalive active (silent ping every 60s). Press Ctrl+C to return to shell; fik stays running.")
-		runKeepaliveLoop(info.Port, false)
+		fmt.Printf("[fik] Keepalive active (silent ping every 60s, stops at %s). Press Ctrl+C to return to shell; fik stays running.\n", st.ExpiresAt)
+		runKeepaliveLoop(info.Port, sessionExpiresAt, false)
 	}
 	return nil
 }
 
-func runKeepaliveLoop(port int, silent bool) {
+func runKeepaliveLoop(port int, expiresAt time.Time, silent bool) {
 	if silent {
 		signal.Ignore(syscall.SIGHUP)
 	}
@@ -3019,10 +3470,16 @@ func runKeepaliveLoop(port int, silent bool) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
 	for {
+		if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
+			return
+		}
 		select {
 		case <-sigCh:
 			return
 		case <-ticker.C:
+			if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
+				return
+			}
 			if resp, err := client.Get(healthURL); err == nil {
 				_ = resp.Body.Close()
 			}
@@ -3283,6 +3740,13 @@ func runUpdate() error {
 
 func main() {
 	initPaths()
+	if len(os.Args) > 1 && os.Args[1] == "__fs-worker" {
+		if err := runFsWorker(); err != nil {
+			_ = json.NewEncoder(os.Stdout).Encode(fsWorkerResponse{OK: false, Error: err.Error()})
+			os.Exit(1)
+		}
+		return
+	}
 	cmd, f, err := parseArgs(os.Args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[fik] Error: %v\n", err)
@@ -3318,11 +3782,15 @@ Options:
                           with --background.)
   --no-shell              Allows file edits, search, logs, and cPanel UAPI, but
                           blocks arbitrary shell commands (shell_exec).
-  --no-sudo               Blocks sudo, su, doas, pkexec, and visudo in shell_exec.
-  --no-root               Blocks system paths and root-level commands in shell_exec.
-  --read-only             Inspect-only mode. Allows host info, logs, processes,
-                          cron list, and file list/search/read. Blocks edits,
-                          deletes, cPanel changes, and shell commands.
+  --no-sudo               Blocks sudo, su, doas, pkexec, and visudo (default: on).
+  --allow-sudo            Explicitly allow sudo-class commands in shell_exec.
+  --no-root               Drop OS privileges to nobody when running as root and
+                          block root paths/commands (default: on).
+  --allow-root            Explicitly allow running tools as root when started as root.
+  --read-only             Inspect-only mode (default: on when running as root).
+  --allow-write           Explicitly allow writes, deletes, cPanel changes, and shell
+                          when running as root.
+  --max-lifetime <min>    Hard session lifetime cap in minutes, 1-1440 (default: 240).
   --port <number>         Bind local server to a fixed port on 127.0.0.1
                           (defaults to an auto-assigned free port).
   --home <dir>            Confine file tools to <dir> (default: $HOME).
@@ -3380,6 +3848,9 @@ Tip: Closing your terminal without stopping fik?
 			fmt.Printf("      Session: background (%s%s)\n", st.BackgroundMode, sess)
 		}
 		fmt.Printf("      Started: %s\n", st.StartedAt)
+		if st.ExpiresAt != "" {
+			fmt.Printf("      Expires: %s\n", st.ExpiresAt)
+		}
 		if f.ShowKey {
 			fmt.Printf("      API Key: %s\n", st.APIKey)
 		} else {
