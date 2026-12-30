@@ -1181,7 +1181,7 @@ def print_banner(state)
   puts border
   puts 'fik is live. Paste this into your AI agent to install the MCP:'
   puts border
-  puts "Web UI:   #{state['uiUrl'] || "#{state['tunnelUrl']}/"}"
+  puts "Web UI:   #{state['uiUrl'] || "#{state['tunnelUrl']}/"}  (wait ~60s if browser shows NXDOMAIN)"
   puts "Password: #{state['uiPassword']}  (expires in 5m; must change on first login, min 12 chars)" if state['uiPassword']
   puts "MCP URL:  #{state['mcpUrl']}"
   puts "API URL:  #{state['apiUrl']}"
@@ -1247,144 +1247,355 @@ def render_web_ui_html
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>fik Control Panel</title>
 <style>
-  *{box-sizing:border-box}
-  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;font-size:14px;line-height:1.5}
-  .wrap{max-width:960px;margin:0 auto;padding:24px 16px}
-  .card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:18px;margin-bottom:16px}
-  .top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}
-  h1{font-size:18px;margin:0;font-weight:600}
-  h2{font-size:14px;margin:0 0 10px;font-weight:600}
-  p.muted{color:#64748b;font-size:12px;margin:4px 0 0}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
-  label.row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #f1f5f9;cursor:pointer}
-  label.row:last-child{border-bottom:0}
-  .row-title{font-weight:500;font-size:13px}
-  .row-sub{color:#64748b;font-size:11px;display:block}
-  input[type=password],input[type=text]{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;font-family:inherit;background:#fff;color:#0f172a}
-  input:focus{outline:2px solid #0f172a;outline-offset:1px}
-  button{padding:7px 12px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:12px;font-weight:500;cursor:pointer}
+  *,*::before,*::after{box-sizing:border-box}
+  html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f8fafc;color:#0f172a;font-size:13px;line-height:1.5}
+  .hidden{display:none!important}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+  .num{font-variant-numeric:tabular-nums}
+
+  /* Buttons & Inputs */
+  button{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 14px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-family:inherit;font-size:12px;font-weight:500;line-height:1.25;cursor:pointer;white-space:nowrap;flex-shrink:0;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+  button:hover:not(:disabled){background:#f8fafc;border-color:#94a3b8}
+  button:focus-visible,input:focus-visible{outline:2px solid #0f172a;outline-offset:2px}
   button.primary{background:#0f172a;color:#fff;border-color:#0f172a}
-  button.active{background:#0f172a;color:#fff;border-color:#0f172a}
+  button.primary:hover:not(:disabled){background:#1e293b;border-color:#1e293b}
   button:disabled{opacity:.45;cursor:not-allowed}
-  .btns{display:flex;flex-wrap:wrap;gap:6px}
-  .msg{font-size:12px;margin-top:8px;min-height:16px;color:#0f766e}
-  .msg.err{color:#b91c1c}
-  .warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:6px;padding:8px 10px;font-size:12px;margin-bottom:12px}
-  .login-box{max-width:360px;margin:80px auto}
-  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-  .table-wrap{overflow-x:auto;border:1px solid #e2e8f0;border-radius:6px}
-  table{width:100%;border-collapse:collapse;font-size:12px}
-  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #f1f5f9;vertical-align:top}
-  th{background:#f8fafc;color:#475569;font-weight:600;white-space:nowrap}
-  td.cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-word;max-width:380px}
-  tr.blocked td{background:#fef2f2}
-  .status-err{color:#b91c1c;font-weight:600}
-  .status-ok{color:#047857;font-weight:500}
-  .hidden{display:none}
-  .meta-line{font-size:12px;color:#475569;margin-top:4px;word-break:break-all}
-  .field{margin-bottom:10px}
-  .field label{display:block;font-size:12px;color:#334155;margin-bottom:4px;font-weight:500}
+  input[type=password],input[type=text]{width:100%;height:38px;padding:0 12px;border:1px solid #cbd5e1;border-radius:6px;font-family:inherit;font-size:13px;background:#fff;color:#0f172a;transition:border-color .12s ease}
+  input[type=password]::placeholder,input[type=text]::placeholder{color:#94a3b8}
+  input[type=password]:hover,input[type=text]:hover{border-color:#94a3b8}
+
+  /* Feedback messages */
+  .msg{font-size:12px;line-height:1.4;margin-top:10px;min-height:17px;color:#047857}
+  .msg:empty{margin-top:0;min-height:0}
+  .msg.err{color:#991b1b}
+
+  /* Login screen */
+  .login-shell{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px}
+  .login-brand{display:flex;align-items:baseline;gap:8px;margin-bottom:18px;font-size:14px}
+  .login-brand strong{font-size:17px;font-weight:700;letter-spacing:-0.03em;color:#0f172a}
+  .login-brand .sep{color:#cbd5e1}
+  .login-brand span{color:#64748b;font-weight:500}
+  .login-panel{width:100%;max-width:400px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:28px}
+  .login-panel h1{margin:0;font-size:18px;font-weight:600;letter-spacing:-0.02em;color:#0f172a}
+  .login-panel .lead{margin:6px 0 0;font-size:13px;color:#64748b;line-height:1.5}
+  .login-form{margin-top:20px}
+  .login-foot{max-width:400px;margin:16px 0 0;text-align:center;font-size:12px;color:#64748b;line-height:1.5}
+
+  /* Form fields */
+  .field{margin-bottom:12px}
+  .field-label{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:5px}
+  .field-label label{font-size:12px;font-weight:500;color:#334155}
+  .field-hint{font-size:11px;color:#64748b}
+
+  /* App shell & top bar */
+  .topbar{background:#fff;border-bottom:1px solid #e2e8f0}
+  .topbar-inner{max-width:1120px;margin:0 auto;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+  .identity{min-width:0}
+  .identity h1{margin:0;font-size:16px;font-weight:600;letter-spacing:-0.02em;color:#0f172a;line-height:1.3}
+  .meta-line{margin-top:3px;font-size:12px;color:#64748b;line-height:1.5;display:flex;flex-wrap:wrap;gap:0 6px}
+  .meta-item{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+  .meta-sep{color:#cbd5e1;user-select:none}
+  .topbar-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+  .workspace{max-width:1120px;margin:0 auto;padding:24px}
+
+  /* Notice banner (flat hairline, no thick left bar) */
+  .notice{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:6px;padding:11px 14px;font-size:12px;line-height:1.45;margin-bottom:20px}
+  .notice strong{font-weight:600;color:#78350f}
+
+  /* Panels */
+  .panel{background:#fff;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden}
+  .panel-head{padding:16px 20px;border-bottom:1px solid #e2e8f0}
+  .panel-head h2{margin:0;font-size:14px;font-weight:600;letter-spacing:-0.01em;color:#0f172a;line-height:1.35}
+  .panel-head p{margin:3px 0 0;font-size:12px;color:#64748b;line-height:1.45}
+  .panel-body{padding:18px 20px}
+  .panel-foot{padding:10px 20px;border-top:1px solid #f1f5f9;background:#fcfcfd;font-size:12px;color:#047857;min-height:38px;display:flex;align-items:center}
+  .panel-foot.err{color:#991b1b}
+  .panel-foot.empty{color:#64748b}
+
+  /* Two-column layout */
+  .grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:20px;align-items:stretch}
+  #perm-card{display:flex;flex-direction:column}
+  #perm-card .perm-list{flex:1 1 auto}
+
+  /* Locked state (forced password change centers cleanly) */
+  #app-view.is-locked .notice{max-width:460px;margin:20px auto 16px}
+  #app-view.is-locked .grid{display:block;max-width:460px;margin:0 auto}
+  #app-view.is-locked #pw-section{border-top:0}
+
+  /* Permission rows with accessible CSS switches */
+  .perm-list{margin:0;display:flex;flex-direction:column}
+  .perm-row{flex:1 1 auto;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:16px 20px;border-bottom:1px solid #f1f5f9;cursor:pointer;transition:background-color .1s ease}
+  .perm-row:last-child{border-bottom:0}
+  .perm-row:hover{background:#f8fafc}
+  .perm-copy{min-width:0}
+  .perm-title{display:block;font-size:13px;font-weight:500;color:#0f172a;line-height:1.35}
+  .perm-desc{display:block;font-size:12px;color:#64748b;margin-top:2px;line-height:1.4}
+  .switch-wrap{display:flex;align-items:center;gap:10px;flex-shrink:0}
+  .switch-state{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:11px;font-weight:500;color:#64748b;min-width:24px;text-align:right}
+  .perm-row:has(input:checked) .switch-state{color:#0f172a}
+  input.switch{appearance:none;-webkit-appearance:none;position:relative;width:36px;height:20px;margin:0;border-radius:999px;background:#cbd5e1;border:1px solid transparent;cursor:pointer;flex-shrink:0;transition:background-color .14s ease}
+  input.switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .14s ease}
+  input.switch:checked{background:#0f172a}
+  input.switch:checked::after{transform:translateX(16px)}
+  input.switch:focus-visible{outline:2px solid #0f172a;outline-offset:2px}
+
+  /* Keepalive segmented control */
+  .section-block{padding:16px 20px}
+  .section-block + .section-block{border-top:1px solid #e2e8f0}
+  .section-block h2{margin:0;font-size:14px;font-weight:600;letter-spacing:-0.01em;color:#0f172a;line-height:1.35}
+  .section-block .sub{margin:3px 0 0;font-size:12px;color:#64748b;line-height:1.45}
+  .segmented{display:inline-flex;flex-wrap:wrap;gap:2px;padding:3px;margin-top:12px;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:7px}
+  .segmented button{border:1px solid transparent;background:transparent;color:#475569;padding:6px 11px;font-size:12px;font-weight:500;border-radius:5px}
+  .segmented button:hover:not(:disabled):not(.active){background:#e2e8f0;border-color:transparent;color:#0f172a}
+  .segmented button.active{background:#fff;color:#0f172a;border-color:#cbd5e1}
+  .segmented button:disabled{opacity:.45;cursor:not-allowed}
+  .ka-meta{margin-top:12px;font-size:12px;color:#64748b;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;line-height:1.5;overflow-wrap:anywhere}
+
+  /* Logs section */
+  .logs-panel{margin-top:20px}
+  .logs-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px;border-bottom:1px solid #e2e8f0}
+  .logs-title-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}
+  .logs-title-row h2{margin:0;font-size:14px;font-weight:600;letter-spacing:-0.01em;color:#0f172a}
+  .log-count{font-size:12px;color:#64748b;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-variant-numeric:tabular-nums}
+  .logs-head p{margin:3px 0 0;font-size:12px;color:#64748b}
+  .logs-tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  .logs-tools input[type=text]{width:210px;height:32px;padding:0 10px;font-size:12px}
+  .auto-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#475569;padding:0 6px;cursor:pointer;user-select:none;white-space:nowrap}
+  .auto-toggle input{margin:0;accent-color:#0f172a;cursor:pointer}
+  .table-wrap{overflow-x:auto}
+  table{width:100%;min-width:720px;border-collapse:collapse;font-size:12px}
+  th{text-align:left;padding:9px 16px;background:#f8fafc;border-bottom:1px solid #e2e8f0;color:#64748b;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
+  td{padding:10px 16px;border-bottom:1px solid #f1f5f9;vertical-align:top;color:#334155;line-height:1.45}
+  tbody tr:last-child td{border-bottom:0}
+  tbody tr:hover td{background:#f8fafc}
+  tbody tr.blocked td{background:#fef8f8}
+  tbody tr.blocked:hover td{background:#fdf2f2}
+  th.r,td.r{text-align:right}
+  td.time{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-variant-numeric:tabular-nums;color:#475569;white-space:nowrap}
+  td.action{font-weight:500;color:#0f172a;white-space:nowrap}
+  td.cmd{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;word-break:break-word;color:#0f172a;max-width:440px}
+  .cmd-err{display:block;margin-top:2px;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;font-size:11px;color:#991b1b}
+  td.status{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:500}
+  td.status-ok{color:#047857}
+  td.status-err{color:#991b1b;font-weight:600}
+  td.dur{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-variant-numeric:tabular-nums;color:#64748b;white-space:nowrap}
+  td.ip{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-variant-numeric:tabular-nums;color:#64748b;white-space:nowrap}
+  td.empty-cell{padding:36px 20px;text-align:center;color:#64748b}
+  .empty-title{display:block;font-size:13px;font-weight:500;color:#334155;margin-bottom:3px}
+  .empty-sub{display:block;font-size:12px;color:#64748b}
+
+  @media (max-width:860px){
+    .grid{grid-template-columns:1fr}
+    .topbar-inner{padding:14px 16px;flex-wrap:wrap}
+    .workspace{padding:16px}
+    .logs-tools{width:100%}
+    .logs-tools input[type=text]{flex:1 1 160px;width:auto}
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div id="login-view" class="card login-box">
-    <h1>fik Control Panel</h1>
-    <p class="muted">Enter the temporary 6-digit startup code printed in your terminal (expires after 5 minutes) or your custom password.</p>
-    <form id="login-form" style="margin-top:14px">
+<div id="login-view" class="login-shell">
+  <div class="login-brand">
+    <strong>fik</strong><span class="sep">&middot;</span><span>Control Panel</span>
+  </div>
+  <div class="login-panel">
+    <h1>Sign in</h1>
+    <p class="lead">Enter the 6-digit startup code printed in your terminal or your custom password.</p>
+    <form id="login-form" class="login-form">
       <div class="field">
-        <label for="login-pass">Password</label>
+        <div class="field-label">
+          <label for="login-pass">Password</label>
+        </div>
         <input id="login-pass" type="password" autocomplete="current-password" placeholder="Startup code or password" required />
       </div>
-      <button class="primary" type="submit" style="width:100%">Unlock</button>
-      <div id="login-msg" class="msg err"></div>
+      <button class="primary" type="submit" style="width:100%;height:38px">Unlock</button>
+      <div id="login-msg" class="msg err" role="alert"></div>
     </form>
   </div>
+  <p class="login-foot">Startup codes expire 5 minutes after launch. Repeated failed attempts trigger a temporary lockout.</p>
+</div>
 
-  <div id="app-view" class="hidden">
-    <div class="top">
-      <div>
+<div id="app-view" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="identity">
         <h1 id="title">fik</h1>
-        <div class="meta-line mono" id="meta"></div>
+        <div id="meta" class="meta-line mono num"></div>
       </div>
-      <div class="btns">
+      <div class="topbar-actions">
         <button id="refresh-all" type="button">Refresh</button>
         <button id="logout-btn" type="button">Sign out</button>
       </div>
     </div>
+  </header>
 
-    <div id="pw-warn" class="warn hidden">Password change required before accessing controls or logs. Choose a password of at least 12 characters.</div>
+  <main class="workspace">
+    <div id="pw-warn" class="notice hidden" role="status">
+      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 12 characters to unlock permissions, keepalive controls, and request logs.
+    </div>
 
     <div class="grid">
-      <div id="perm-card" class="card">
-        <h2>Agent Permissions</h2>
-        <p class="muted">Applied immediately to incoming MCP and REST API requests.</p>
-        <div style="margin-top:8px">
-          <label class="row"><span><span class="row-title">Read-only</span><span class="row-sub">Block file edits, deletes, cPanel changes, and shell</span></span><input id="perm-readOnly" type="checkbox" /></label>
-          <label class="row"><span><span class="row-title">No shell</span><span class="row-sub">Disable shell_exec completely</span></span><input id="perm-noShell" type="checkbox" /></label>
-          <label class="row"><span><span class="row-title">No sudo</span><span class="row-sub">Block sudo, su, doas, pkexec, and visudo</span></span><input id="perm-noSudo" type="checkbox" /></label>
-          <label class="row"><span><span class="row-title">No root</span><span class="row-sub">Drop OS privileges to nobody when running as root and block root paths/commands</span></span><input id="perm-noRoot" type="checkbox" /></label>
+      <section id="perm-card" class="panel" aria-labelledby="perm-heading">
+        <div class="panel-head">
+          <h2 id="perm-heading">Agent permissions</h2>
+          <p>Enforced immediately on incoming MCP and REST API requests.</p>
         </div>
-        <div id="perm-msg" class="msg"></div>
-      </div>
+        <div class="perm-list">
+          <label class="perm-row" for="perm-readOnly">
+            <span class="perm-copy">
+              <span class="perm-title">Read-only</span>
+              <span class="perm-desc">Block file edits, deletes, cPanel mutations, and shell execution</span>
+            </span>
+            <span class="switch-wrap">
+              <span class="switch-state" id="state-readOnly">Off</span>
+              <input id="perm-readOnly" class="switch" type="checkbox" role="switch" />
+            </span>
+          </label>
+          <label class="perm-row" for="perm-noShell">
+            <span class="perm-copy">
+              <span class="perm-title">No shell</span>
+              <span class="perm-desc">Disable shell_exec completely while keeping scoped file tools</span>
+            </span>
+            <span class="switch-wrap">
+              <span class="switch-state" id="state-noShell">Off</span>
+              <input id="perm-noShell" class="switch" type="checkbox" role="switch" />
+            </span>
+          </label>
+          <label class="perm-row" for="perm-noSudo">
+            <span class="perm-copy">
+              <span class="perm-title">No sudo</span>
+              <span class="perm-desc">Block sudo, su, doas, pkexec, and visudo in shell commands</span>
+            </span>
+            <span class="switch-wrap">
+              <span class="switch-state" id="state-noSudo">Off</span>
+              <input id="perm-noSudo" class="switch" type="checkbox" role="switch" />
+            </span>
+          </label>
+          <label class="perm-row" for="perm-noRoot">
+            <span class="perm-copy">
+              <span class="perm-title">No root</span>
+              <span class="perm-desc">Drop OS privileges to nobody when running as root and block system paths</span>
+            </span>
+            <span class="switch-wrap">
+              <span class="switch-state" id="state-noRoot">Off</span>
+              <input id="perm-noRoot" class="switch" type="checkbox" role="switch" />
+            </span>
+          </label>
+        </div>
+        <div id="perm-msg" class="panel-foot empty" role="status">Changes apply to subsequent requests.</div>
+      </section>
 
-      <div class="card">
-        <div id="ka-section">
-          <h2>Keepalive / Background</h2>
-          <p class="muted">Keeps the service active until the maximum session lifetime expires.</p>
-          <div class="btns" style="margin-top:12px" id="ka-buttons">
+      <div class="panel">
+        <section id="ka-section" class="section-block" aria-labelledby="ka-heading">
+          <h2 id="ka-heading">Keepalive &amp; background</h2>
+          <p class="sub">Keeps the session alive up to the maximum lifetime cap.</p>
+          <div id="ka-buttons" class="segmented" role="group" aria-label="Keepalive mode">
             <button type="button" data-ka="off">Off</button>
-            <button type="button" data-ka="ping">Ping (60s)</button>
+            <button type="button" data-ka="ping">Ping 60s</button>
             <button type="button" data-ka="tmux">tmux</button>
             <button type="button" data-ka="screen">screen</button>
             <button type="button" data-ka="nohup">nohup</button>
           </div>
-          <div class="meta-line" id="ka-status" style="margin-top:12px"></div>
-          <div id="ka-msg" class="msg"></div>
-          <hr style="border:0;border-top:1px solid #e2e8f0;margin:16px 0" />
-        </div>
-        <h2>Change Password</h2>
-        <form id="pw-form">
-          <div class="field"><label for="pw-cur">Current password</label><input id="pw-cur" type="password" autocomplete="current-password" required /></div>
-          <div class="field"><label for="pw-new">New password (min 12 chars)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="12" required /></div>
-          <button class="primary" type="submit">Update password</button>
-          <div id="pw-msg" class="msg"></div>
-        </form>
+          <div id="ka-status" class="ka-meta num"></div>
+          <div id="ka-msg" class="msg" role="status"></div>
+        </section>
+
+        <section id="pw-section" class="section-block" aria-labelledby="pw-heading">
+          <h2 id="pw-heading">Password</h2>
+          <p class="sub">Stored as a salted SHA-256 hash in memory only.</p>
+          <form id="pw-form" style="margin-top:14px">
+            <div class="field">
+              <div class="field-label">
+                <label for="pw-cur">Current password</label>
+              </div>
+              <input id="pw-cur" type="password" autocomplete="current-password" required />
+            </div>
+            <div class="field">
+              <div class="field-label">
+                <label for="pw-new">New password</label>
+                <span class="field-hint">Minimum 12 characters</span>
+              </div>
+              <input id="pw-new" type="password" autocomplete="new-password" minlength="12" required />
+            </div>
+            <button class="primary" type="submit">Update password</button>
+            <div id="pw-msg" class="msg" role="status"></div>
+          </form>
+        </section>
       </div>
     </div>
 
-    <div id="logs-card" class="card">
-      <div class="top" style="margin-bottom:10px">
+    <section id="logs-card" class="panel logs-panel" aria-labelledby="logs-heading">
+      <div class="logs-head">
         <div>
-          <h2 style="margin:0">Incoming Requests &amp; Commands</h2>
-          <p class="muted">Shows exact UTC date/time, tool or endpoint, command/path sent by your agent, and status.</p>
+          <div class="logs-title-row">
+            <h2 id="logs-heading">Request &amp; command log</h2>
+            <span id="log-count" class="log-count"></span>
+          </div>
+          <p>UTC timestamp, action, command or path sent by the agent, HTTP status, duration, and client IP.</p>
         </div>
-        <div class="btns" style="align-items:center">
-          <input id="log-filter" type="text" placeholder="Filter commands..." style="width:170px;padding:5px 8px;font-size:12px" />
-          <label style="font-size:12px;color:#475569;display:flex;align-items:center;gap:4px"><input id="auto-refresh" type="checkbox" checked />Auto</label>
+        <div class="logs-tools">
+          <input id="log-filter" type="text" placeholder="Filter action, command, IP..." aria-label="Filter logs" />
+          <label class="auto-toggle" for="auto-refresh"><input id="auto-refresh" type="checkbox" checked />Auto-refresh</label>
           <button id="logs-refresh" type="button">Reload</button>
         </div>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Date / Time (UTC)</th><th>Action</th><th>Command / Path</th><th>Status</th><th>Time</th><th>IP</th></tr></thead>
-          <tbody id="logs-body"><tr><td colspan="6" style="color:#64748b">No requests yet.</td></tr></tbody>
+          <thead>
+            <tr>
+              <th>Timestamp (UTC)</th>
+              <th>Action</th>
+              <th>Command / path</th>
+              <th class="r">Status</th>
+              <th class="r">Duration</th>
+              <th>Client IP</th>
+            </tr>
+          </thead>
+          <tbody id="logs-body">
+            <tr><td colspan="6" class="empty-cell"><span class="empty-title">No requests recorded yet</span><span class="empty-sub">Incoming MCP and REST API calls appear here automatically.</span></td></tr>
+          </tbody>
         </table>
       </div>
-    </div>
-  </div>
+    </section>
+  </main>
 </div>
+
 <script>
 (function(){
   let csrf = '';
   let allLogs = [];
   let timer = null;
+  const PERM_KEYS = ['readOnly', 'noShell', 'noSudo', 'noRoot'];
   const $ = (id) => document.getElementById(id);
 
   function setMsg(id, text, isErr) {
     const el = $(id);
+    if (!el) return;
+    if (id === 'perm-msg') {
+      el.textContent = text || 'Changes apply to subsequent requests.';
+      el.className = 'panel-foot' + (text ? (isErr ? ' err' : '') : ' empty');
+      return;
+    }
     el.textContent = text || '';
     el.className = 'msg' + (isErr ? ' err' : '');
+  }
+
+  function syncSwitchLabels() {
+    for (const k of PERM_KEYS) {
+      const box = $('perm-' + k);
+      const lbl = $('state-' + k);
+      if (box && lbl) lbl.textContent = box.checked ? 'On' : 'Off';
+    }
+  }
+
+  function formatUtcTime(raw) {
+    if (!raw) return '-';
+    const s = String(raw);
+    if (s.length >= 19 && s.charAt(10) === 'T') {
+      return s.slice(0, 10) + ' ' + s.slice(11, 19);
+    }
+    return s;
   }
 
   async function api(path, opts) {
@@ -1404,6 +1615,7 @@ def render_web_ui_html
   function showLogin() {
     $('login-view').classList.remove('hidden');
     $('app-view').classList.add('hidden');
+    $('app-view').classList.remove('is-locked');
     if (timer) { clearInterval(timer); timer = null; }
   }
 
@@ -1412,34 +1624,56 @@ def render_web_ui_html
     const mustChange = !!state.mustChangePassword;
     $('login-view').classList.add('hidden');
     $('app-view').classList.remove('hidden');
-    $('title').textContent = 'fik v' + state.version + ' — ' + state.mode;
+    $('app-view').classList.toggle('is-locked', mustChange);
+    $('title').textContent = 'fik v' + state.version + ' · ' + state.mode;
     const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
-    if (state.privilegesDropped) metaParts.push('OS privileges: nobody');
-    if (state.expiresAt) metaParts.push('Session expires: ' + state.expiresAt);
-    $('meta').textContent = metaParts.join('  |  ');
+    if (state.privilegesDropped) metaParts.push('OS user: nobody');
+    if (state.expiresAt) metaParts.push('Expires: ' + formatUtcTime(state.expiresAt) + ' UTC');
+    const metaEl = $('meta');
+    metaEl.textContent = '';
+    metaParts.forEach((part, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'meta-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '·';
+        metaEl.appendChild(sep);
+      }
+      const sp = document.createElement('span');
+      sp.className = 'meta-item';
+      sp.textContent = part;
+      metaEl.appendChild(sp);
+    });
     $('pw-warn').classList.toggle('hidden', !mustChange);
     $('perm-card').classList.toggle('hidden', mustChange);
     $('ka-section').classList.toggle('hidden', mustChange);
     $('logs-card').classList.toggle('hidden', mustChange);
-    for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
-      $('perm-' + k).checked = !!state.permissions[k];
+    for (const k of PERM_KEYS) {
+      $('perm-' + k).checked = !!(state.permissions && state.permissions[k]);
     }
+    syncSwitchLabels();
     const ka = state.keepalive || {};
     const avail = ka.available || {};
     for (const btn of $('ka-buttons').querySelectorAll('button')) {
       const m = btn.getAttribute('data-ka');
       btn.classList.toggle('active', (ka.mode || 'off') === m);
+      btn.setAttribute('aria-pressed', (ka.mode || 'off') === m ? 'true' : 'false');
       if (m === 'tmux' || m === 'screen' || m === 'nohup') {
         btn.disabled = !avail[m];
-        btn.title = avail[m] ? 'Available on host' : m + ' not installed on host';
+        btn.title = avail[m] ? 'Available on host' : m + ' is not installed on this host';
       }
     }
     const parts = ['Active: ' + (ka.mode || 'off')];
-    if (ka.pid) parts.push('Worker PID: ' + ka.pid);
-    if (ka.lastPingAt) parts.push('Last ping: ' + ka.lastPingAt);
-    if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push('Pings: ' + ka.pingCount);
-    if (typeof state.remainingSec === 'number') parts.push('Session left: ' + Math.max(0, Math.floor(state.remainingSec / 60)) + 'm');
-    $('ka-status').textContent = parts.join('  |  ');
+    if (ka.pid) parts.push('PID ' + ka.pid);
+    if (ka.lastPingAt) parts.push('Last ping: ' + formatUtcTime(ka.lastPingAt));
+    if (typeof ka.pingCount === 'number' && ka.pingCount > 0) parts.push(ka.pingCount + ' pings');
+    if (typeof state.remainingSec === 'number') {
+      const mins = Math.max(0, Math.floor(state.remainingSec / 60));
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      parts.push('Time left: ' + (h > 0 ? h + 'h ' + m + 'm' : m + 'm'));
+    }
+    $('ka-status').textContent = parts.join(' · ');
     if (!mustChange && !timer && $('auto-refresh').checked) {
       timer = setInterval(() => { loadLogs(); }, 3000);
     } else if (mustChange && timer) {
@@ -1451,37 +1685,79 @@ def render_web_ui_html
   function renderLogs() {
     const q = $('log-filter').value.trim().toLowerCase();
     const rows = q ? allLogs.filter((e) => (e.time + ' ' + e.action + ' ' + e.command + ' ' + e.ip + ' ' + (e.error || '')).toLowerCase().includes(q)) : allLogs;
+    const blockedCount = rows.filter((e) => e.blocked || e.status >= 400).length;
+    const countEl = $('log-count');
+    if (countEl) {
+      if (!allLogs.length) {
+        countEl.textContent = '';
+      } else {
+        const label = rows.length === 1 ? '1 entry' : rows.length + ' entries';
+        countEl.textContent = blockedCount > 0 ? label + ' · ' + blockedCount + ' blocked' : label;
+      }
+    }
     const tb = $('logs-body');
     tb.textContent = '';
     if (!rows.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       td.colSpan = 6;
-      td.style.color = '#64748b';
-      td.textContent = 'No matching requests.';
+      td.className = 'empty-cell';
+      const title = document.createElement('span');
+      title.className = 'empty-title';
+      title.textContent = q ? 'No requests match this filter' : 'No requests recorded yet';
+      const sub = document.createElement('span');
+      sub.className = 'empty-sub';
+      sub.textContent = q ? 'Clear or broaden your filter query to view recorded activity.' : 'Incoming MCP and REST API calls appear here automatically.';
+      td.appendChild(title);
+      td.appendChild(sub);
       tr.appendChild(td);
       tb.appendChild(tr);
       return;
     }
     for (const e of rows) {
+      const isBad = !!(e.blocked || e.status >= 400);
       const tr = document.createElement('tr');
-      if (e.blocked || e.status >= 400) tr.className = 'blocked';
-      const cells = [
-        e.time || '-',
-        e.action || e.method || '-',
-        (e.command || '-') + (e.error ? ' [' + e.error + ']' : ''),
-        String(e.status || '-'),
-        (e.durationMs !== undefined ? e.durationMs + 'ms' : '-'),
-        e.ip || '-',
-      ];
-      cells.forEach((val, idx) => {
-        const td = document.createElement('td');
-        if (idx === 2) td.className = 'cmd';
-        if (idx === 3) td.className = e.status >= 400 ? 'status-err' : 'status-ok';
-        if (idx === 0) td.className = 'mono';
-        td.textContent = val;
-        tr.appendChild(td);
-      });
+      if (isBad) tr.className = 'blocked';
+
+      const tdTime = document.createElement('td');
+      tdTime.className = 'time';
+      tdTime.textContent = formatUtcTime(e.time);
+      if (e.time) tdTime.title = String(e.time);
+      tr.appendChild(tdTime);
+
+      const tdAction = document.createElement('td');
+      tdAction.className = 'action';
+      tdAction.textContent = e.action || e.method || '-';
+      tr.appendChild(tdAction);
+
+      const tdCmd = document.createElement('td');
+      tdCmd.className = 'cmd';
+      const cmdText = document.createTextNode(e.command || '-');
+      tdCmd.appendChild(cmdText);
+      if (e.error) {
+        const errSpan = document.createElement('span');
+        errSpan.className = 'cmd-err';
+        errSpan.textContent = e.error;
+        tdCmd.appendChild(errSpan);
+      }
+      tr.appendChild(tdCmd);
+
+      const tdStatus = document.createElement('td');
+      tdStatus.className = 'r status ' + (isBad ? 'status-err' : 'status-ok');
+      const code = e.status ? String(e.status) : '-';
+      tdStatus.textContent = e.blocked ? code + ' Blocked' : code;
+      tr.appendChild(tdStatus);
+
+      const tdDur = document.createElement('td');
+      tdDur.className = 'r dur';
+      tdDur.textContent = e.durationMs !== undefined ? e.durationMs + 'ms' : '-';
+      tr.appendChild(tdDur);
+
+      const tdIp = document.createElement('td');
+      tdIp.className = 'ip';
+      tdIp.textContent = e.ip || '-';
+      tr.appendChild(tdIp);
+
       tb.appendChild(tr);
     }
   }
@@ -1519,7 +1795,7 @@ def render_web_ui_html
     showLogin();
   });
 
-  $('refresh-all').addEventListener('click', async () => { await loadState(); await loadLogs(); });
+  $('refresh-all').addEventListener('click', async () => { const ok = await loadState(); if (ok && !$('app-view').classList.contains('is-locked')) await loadLogs(); });
   $('logs-refresh').addEventListener('click', loadLogs);
   $('log-filter').addEventListener('input', renderLogs);
   $('auto-refresh').addEventListener('change', (ev) => {
@@ -1527,8 +1803,9 @@ def render_web_ui_html
     if (!ev.target.checked && timer) { clearInterval(timer); timer = null; }
   });
 
-  for (const k of ['readOnly', 'noShell', 'noSudo', 'noRoot']) {
+  for (const k of PERM_KEYS) {
     $('perm-' + k).addEventListener('change', async () => {
+      syncSwitchLabels();
       const body = {
         readOnly: $('perm-readOnly').checked,
         noShell: $('perm-noShell').checked,
@@ -1536,7 +1813,7 @@ def render_web_ui_html
         noRoot: $('perm-noRoot').checked,
       };
       const r = await api('/ui/api/permissions', { method: 'POST', body });
-      if (!r.ok) { setMsg('perm-msg', r.data.error || 'Failed to save.', true); await loadState(); return; }
+      if (!r.ok) { setMsg('perm-msg', r.data.error || 'Failed to save permissions.', true); await loadState(); return; }
       setMsg('perm-msg', 'Permissions updated.', false);
       showApp(r.data);
     });

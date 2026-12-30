@@ -37,6 +37,12 @@ const TROUBLESHOOTING_ITEMS = [
     cause: 'Code cells run Python (not bash), and each ! call starts a fresh shell without reloading your profile. Root installs auto-link into /usr/local/bin; non-root notebooks need the full path or a one-time PATH update.',
     fix: `!curl -4 -fsSL --show-error --connect-timeout 10 --max-time 60 ${FIK_RAW_BASE}/install.sh | bash\n!start fik --background\n\n# Non-root notebooks (run once in Python, or use !~/.local/bin/start fik):\nimport os\nos.environ["PATH"] = os.path.expanduser("~/.local/bin") + ":" + os.environ["PATH"]\n\n# Note: push repo changes to main so install.sh and fik update serve them.`,
   },
+  {
+    title: 'Browser shows DNS_PROBE_FINISHED_NXDOMAIN',
+    symptom: 'Web UI link fails to load right after start fik, even though fik doctor shows HTTP 200',
+    cause: 'Opening a brand-new trycloudflare.com URL too early can hit DNS propagation lag or negative DNS caching on your local ISP/OS resolver.',
+    fix: `Wait at least 60 seconds after start fik, then reload or open in an Incognito window.\n\nIf it stays cached, confirm the tunnel is live from the host:\nfik status\nfik doctor`,
+  },
 ];
 
 export function TroubleshootingSection() {
