@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -98,16 +99,77 @@ def is_world_accessible_dir(dir_path: str) -> bool:
         return False
 
 
-def resolve_default_host_root(no_root: bool) -> str:
+def is_dir_writable_by_ids(dir_path: str, uid: int, gid: int) -> bool:
+    try:
+        st = os.stat(dir_path)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid == uid and (mode & 0o300) == 0o300:
+            return True
+        if st.st_gid == gid and (mode & 0o030) == 0o030:
+            return True
+        return (mode & 0o003) == 0o003
+    except OSError:
+        return False
+
+
+def is_host_root_writable(config: dict[str, Any]) -> bool:
+    home = str(config.get("home") or "")
+    if not home:
+        return False
+    if is_running_as_root() and bool(config.get("noRoot")):
+        drop = resolve_unprivileged_ids()
+        return is_dir_writable_by_ids(home, int(drop["uid"]), int(drop["gid"]))
+    return os.access(home, os.W_OK | os.X_OK)
+
+
+def ensure_writable_workspace(drop: dict[str, Any]) -> str:
+    preferred = "/tmp/fik-workspace"
+    uid = int(drop["uid"])
+    gid = int(drop["gid"])
+    try:
+        if os.path.lexists(preferred):
+            lst = os.lstat(preferred)
+            if not stat.S_ISLNK(lst.st_mode) and stat.S_ISDIR(lst.st_mode) and lst.st_uid in (0, uid):
+                os.chown(preferred, uid, gid)
+                os.chmod(preferred, 0o700)
+                return preferred
+        else:
+            os.mkdir(preferred, 0o700)
+            os.chown(preferred, uid, gid)
+            os.chmod(preferred, 0o700)
+            return preferred
+    except OSError:
+        pass
+    try:
+        unique_dir = tempfile.mkdtemp(prefix="fik-workspace-", dir="/tmp")
+        os.chown(unique_dir, uid, gid)
+        os.chmod(unique_dir, 0o700)
+        return unique_dir
+    except OSError:
+        return ""
+
+
+def resolve_default_host_root(no_root: bool, read_only: bool) -> str:
     homedir = str(Path.home())
     if is_running_as_root() and no_root and os.path.abspath(homedir) == "/root":
         cwd = os.path.abspath(os.getcwd())
+        candidate = ""
         if cwd != "/" and cwd != "/root" and not cwd.startswith("/root/") and is_world_accessible_dir(cwd):
-            return cwd
-        if is_world_accessible_dir("/content"):
-            return "/content"
-        if is_world_accessible_dir("/tmp"):
-            return "/tmp"
+            candidate = cwd
+        elif is_world_accessible_dir("/content"):
+            candidate = "/content"
+        elif is_world_accessible_dir("/tmp"):
+            candidate = "/tmp"
+        if not read_only:
+            drop = resolve_unprivileged_ids()
+            if not candidate or candidate == "/tmp" or not is_dir_writable_by_ids(candidate, int(drop["uid"]), int(drop["gid"])):
+                ws = ensure_writable_workspace(drop)
+                if ws:
+                    return ws
+        if candidate:
+            return candidate
     return homedir
 
 
@@ -857,6 +919,8 @@ def run_host_info(config: dict[str, Any]) -> dict[str, Any]:
         "release": platform.release(),
         "runtime": f"python {platform.python_version()}",
         "home": config["home"],
+        "hostRootWritable": is_host_root_writable(config),
+        "effectiveUser": get_effective_user(config),
         "mode": current_mode_label(config),
         "disk": disk,
     }
@@ -3263,6 +3327,11 @@ def print_banner(state: dict[str, Any]) -> None:
     print(f"API Key:  {state['apiKey']}")
     print(f"Header:   Authorization: Bearer {state['apiKey']}")
     print(f"Mode:     {state['mode']}  |  Root: {state['home']}")
+    perms = state.get("permissions") or {}
+    if is_running_as_root() and perms.get("noRoot") is not False and perms.get("readOnly") is False:
+        drop = resolve_unprivileged_ids()
+        if not is_dir_writable_by_ids(str(state["home"]), int(drop["uid"]), int(drop["gid"])):
+            print(f"Warning:  Host root {state['home']} is not writable by {drop['user']} (fs_write/fs_patch/fs_delete will fail with EACCES). Pass --home <writable-dir> or use --read-only.")
     if state.get("expiresAt"):
         print(f"Expires:  {state['expiresAt']}  (max session lifetime)")
     if state.get("backgroundMode"):
@@ -3375,7 +3444,7 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
             raise ValueError(f'Unknown argument: {tok}. Run "fik help" for usage.')
         i += 1
     if not flags["explicitHome"] and command in ("start", "restart", "serve"):
-        flags["home"] = resolve_default_host_root(bool(flags["noRoot"]))
+        flags["home"] = resolve_default_host_root(bool(flags["noRoot"]), bool(flags["readOnly"]))
     return command, flags
 
 

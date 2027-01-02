@@ -77,19 +77,82 @@ function isWorldAccessibleDir(dirPath) {
   }
 }
 
-function resolveDefaultHostRoot(noRoot) {
+function isDirWritableByIds(dirPath, uid, gid) {
+  try {
+    const st = fs.statSync(dirPath);
+    if (!st.isDirectory()) return false;
+    const mode = st.mode & 0o777;
+    if (st.uid === uid && (mode & 0o300) === 0o300) return true;
+    if (st.gid === gid && (mode & 0o030) === 0o030) return true;
+    return (mode & 0o003) === 0o003;
+  } catch {
+    return false;
+  }
+}
+
+function isHostRootWritable(config) {
+  if (!config || !config.home) return false;
+  if (isRunningAsRoot() && config.noRoot) {
+    const drop = resolveUnprivilegedIds();
+    return isDirWritableByIds(config.home, drop.uid, drop.gid);
+  }
+  try {
+    fs.accessSync(config.home, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureWritableWorkspace(drop) {
+  const preferred = '/tmp/fik-workspace';
+  try {
+    if (fs.existsSync(preferred)) {
+      const lst = fs.lstatSync(preferred);
+      if (!lst.isSymbolicLink() && lst.isDirectory() && (lst.uid === 0 || lst.uid === drop.uid)) {
+        fs.chownSync(preferred, drop.uid, drop.gid);
+        fs.chmodSync(preferred, 0o700);
+        return preferred;
+      }
+    } else {
+      fs.mkdirSync(preferred, { mode: 0o700 });
+      fs.chownSync(preferred, drop.uid, drop.gid);
+      fs.chmodSync(preferred, 0o700);
+      return preferred;
+    }
+  } catch {
+    // Fall back to a unique directory below /tmp
+  }
+  try {
+    const uniqueDir = fs.mkdtempSync('/tmp/fik-workspace-');
+    fs.chownSync(uniqueDir, drop.uid, drop.gid);
+    fs.chmodSync(uniqueDir, 0o700);
+    return uniqueDir;
+  } catch {
+    return '';
+  }
+}
+
+function resolveDefaultHostRoot(noRoot, readOnly) {
   const homedir = os.homedir();
   if (isRunningAsRoot() && noRoot && path.resolve(homedir) === '/root') {
     const cwd = path.resolve(process.cwd());
+    let candidate = '';
     if (cwd !== '/' && cwd !== '/root' && !cwd.startsWith('/root/') && isWorldAccessibleDir(cwd)) {
-      return cwd;
+      candidate = cwd;
+    } else if (isWorldAccessibleDir('/content')) {
+      candidate = '/content';
+    } else if (isWorldAccessibleDir('/tmp')) {
+      candidate = '/tmp';
     }
-    if (isWorldAccessibleDir('/content')) {
-      return '/content';
+    if (!readOnly) {
+      const drop = resolveUnprivilegedIds();
+      if (!candidate || candidate === '/tmp' || !isDirWritableByIds(candidate, drop.uid, drop.gid)) {
+        const ws = ensureWritableWorkspace(drop);
+        if (ws) return ws;
+      }
     }
-    if (isWorldAccessibleDir('/tmp')) {
-      return '/tmp';
-    }
+    if (candidate) return candidate;
   }
   return homedir;
 }
@@ -474,7 +537,7 @@ function parseArgs(argv) {
   }
 
   if (!flags.explicitHome && (command === 'start' || command === 'restart' || command === 'serve')) {
-    flags.home = resolveDefaultHostRoot(flags.noRoot);
+    flags.home = resolveDefaultHostRoot(flags.noRoot, flags.readOnly);
   }
 
   return { command, flags };
@@ -876,6 +939,8 @@ async function runHostInfo(config) {
     node: process.version,
     uptimeSeconds: Math.floor(os.uptime()),
     home: config.home,
+    hostRootWritable: isHostRootWritable(config),
+    effectiveUser: getEffectiveUser(config),
     mode: currentModeLabel(config),
     disk,
   };
@@ -3389,6 +3454,13 @@ function printBanner(state) {
   console.log(\`API Key:  \${state.apiKey}\`);
   console.log(\`Header:   Authorization: Bearer \${state.apiKey}\`);
   console.log(\`Mode:     \${state.mode}  |  Root: \${state.home}\`);
+  const perms = state.permissions || {};
+  if (isRunningAsRoot() && perms.noRoot !== false && perms.readOnly === false) {
+    const drop = resolveUnprivilegedIds();
+    if (!isDirWritableByIds(state.home, drop.uid, drop.gid)) {
+      console.log(\`Warning:  Host root \${state.home} is not writable by \${drop.user} (fs_write/fs_patch/fs_delete will fail with EACCES). Pass --home <writable-dir> or use --read-only.\`);
+    }
+  }
   if (state.expiresAt) {
     console.log(\`Expires:  \${state.expiresAt}  (max session lifetime)\`);
   }

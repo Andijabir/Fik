@@ -424,20 +424,98 @@ func isWorldAccessibleDir(dirPath string) bool {
 	return st.IsDir() && (st.Mode().Perm()&0o005) == 0o005
 }
 
-func resolveDefaultHostRoot(noRoot bool) string {
+func isDirWritableByIDs(dirPath string, uid, gid int) bool {
+	st, err := os.Stat(dirPath)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	statT, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	mode := st.Mode().Perm()
+	if int(statT.Uid) == uid && (mode&0o300) == 0o300 {
+		return true
+	}
+	if int(statT.Gid) == gid && (mode&0o030) == 0o030 {
+		return true
+	}
+	return (mode & 0o003) == 0o003
+}
+
+func isHostRootWritable(cfg config) bool {
+	if cfg.Home == "" {
+		return false
+	}
+	if isRunningAsRoot() && cfg.NoRoot {
+		drop, err := resolveUnprivilegedIDs()
+		if err != nil {
+			return false
+		}
+		return isDirWritableByIDs(cfg.Home, drop.UID, drop.GID)
+	}
+	probe, err := os.CreateTemp(cfg.Home, ".fik-write-check-*")
+	if err != nil {
+		return false
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func ensureWritableWorkspace(drop dropIDs) string {
+	preferred := "/tmp/fik-workspace"
+	if lst, err := os.Lstat(preferred); err == nil {
+		statT, ok := lst.Sys().(*syscall.Stat_t)
+		if ok && (lst.Mode()&os.ModeSymlink) == 0 && lst.IsDir() && (statT.Uid == 0 || int(statT.Uid) == drop.UID) {
+			if os.Chown(preferred, drop.UID, drop.GID) == nil && os.Chmod(preferred, 0o700) == nil {
+				return preferred
+			}
+		}
+	} else if os.IsNotExist(err) {
+		if os.Mkdir(preferred, 0o700) == nil && os.Chown(preferred, drop.UID, drop.GID) == nil && os.Chmod(preferred, 0o700) == nil {
+			return preferred
+		}
+	}
+	uniqueDir, err := os.MkdirTemp("/tmp", "fik-workspace-")
+	if err != nil {
+		return ""
+	}
+	if os.Chown(uniqueDir, drop.UID, drop.GID) != nil || os.Chmod(uniqueDir, 0o700) != nil {
+		_ = os.RemoveAll(uniqueDir)
+		return ""
+	}
+	return uniqueDir
+}
+
+func resolveDefaultHostRoot(noRoot, readOnly bool) string {
 	home, _ := os.UserHomeDir()
 	if isRunningAsRoot() && noRoot && filepath.Clean(home) == "/root" {
+		candidate := ""
 		if cwd, err := os.Getwd(); err == nil {
 			cwd = filepath.Clean(cwd)
 			if cwd != "/" && cwd != "/root" && !strings.HasPrefix(cwd, "/root/") && isWorldAccessibleDir(cwd) {
-				return cwd
+				candidate = cwd
 			}
 		}
-		if isWorldAccessibleDir("/content") {
-			return "/content"
+		if candidate == "" && isWorldAccessibleDir("/content") {
+			candidate = "/content"
 		}
-		if isWorldAccessibleDir("/tmp") {
-			return "/tmp"
+		if candidate == "" && isWorldAccessibleDir("/tmp") {
+			candidate = "/tmp"
+		}
+		if !readOnly {
+			if drop, err := resolveUnprivilegedIDs(); err == nil {
+				if candidate == "" || candidate == "/tmp" || !isDirWritableByIDs(candidate, drop.UID, drop.GID) {
+					if ws := ensureWritableWorkspace(drop); ws != "" {
+						return ws
+					}
+				}
+			}
+		}
+		if candidate != "" {
+			return candidate
 		}
 	}
 	return home
@@ -800,9 +878,11 @@ func runHostInfo(cfg config) map[string]any {
 		"platform": runtime.GOOS,
 		"arch":     runtime.GOARCH,
 		"runtime":  "go " + runtime.Version(),
-		"home":     cfg.Home,
-		"mode":     currentModeLabel(cfg),
-		"disk":     disk,
+		"home":             cfg.Home,
+		"hostRootWritable": isHostRootWritable(cfg),
+		"effectiveUser":    getEffectiveUser(cfg),
+		"mode":             currentModeLabel(cfg),
+		"disk":             disk,
 	}
 }
 
@@ -3301,6 +3381,11 @@ func printBanner(st stateFile) {
 	fmt.Printf("API Key:  %s\n", st.APIKey)
 	fmt.Printf("Header:   Authorization: Bearer %s\n", st.APIKey)
 	fmt.Printf("Mode:     %s  |  Root: %s\n", st.Mode, st.Home)
+	if isRunningAsRoot() && st.Permissions != nil && st.Permissions.NoRoot && !st.Permissions.ReadOnly {
+		if drop, err := resolveUnprivilegedIDs(); err == nil && !isDirWritableByIDs(st.Home, drop.UID, drop.GID) {
+			fmt.Printf("Warning:  Host root %s is not writable by %s (fs_write/fs_patch/fs_delete will fail with EACCES). Pass --home <writable-dir> or use --read-only.\n", st.Home, drop.User)
+		}
+	}
 	if st.ExpiresAt != "" {
 		fmt.Printf("Expires:  %s\n", st.ExpiresAt)
 	}
@@ -3516,7 +3601,7 @@ func parseArgs(argv []string) (string, flags, error) {
 		f.NoRoot = true
 	}
 	if !f.ExplicitHome && (cmd == "start" || cmd == "restart" || cmd == "serve") {
-		f.Home = resolveDefaultHostRoot(f.NoRoot)
+		f.Home = resolveDefaultHostRoot(f.NoRoot, f.ReadOnly)
 	}
 	return cmd, f, nil
 }

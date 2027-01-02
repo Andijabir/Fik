@@ -550,11 +550,38 @@ async function runRootDefaultsAndDropSuite(label: 'node' | 'py', cmd: string, ar
     const pub = await apiReq(portBase + 1, 'GET', '/api/v1/fs/read?path=public.txt');
     assert.equal(pub.status, 200, `${label} fs_read must succeed on 0644 file`);
     assert.equal(pub.json?.content, 'WORLD_OK');
+    const infoDrop = await apiReq(portBase + 1, 'GET', '/api/v1/host/info');
+    assert.equal(infoDrop.status, 200);
+    assert.equal(infoDrop.json?.hostRootWritable, false, `${label} host_info must report hostRootWritable=false for 0755 root-owned dir`);
+    assert.equal(infoDrop.json?.effectiveUser, 'nobody', `${label} host_info must report effectiveUser=nobody`);
     assert.equal((await apiReq(portBase + 1, 'POST', '/api/v1/fs/write', { path: 'nope.txt', content: 'x' })).status, 400, `${label} fs_write into root-owned 0755 dir must fail`);
     assert.equal((await apiReq(portBase + 1, 'DELETE', '/api/v1/fs/delete', { path: 'public.txt' })).status, 400, `${label} fs_delete in root-owned 0755 dir must fail`);
     assert.equal((await apiReq(portBase + 1, 'GET', '/api/v1/logs/tail?path=fik')).status, 400, `${label} log_tail shortcut fik must be blocked under root+noRoot`);
   } finally {
     try { cDrop.kill('SIGTERM'); } catch { /* already exited */ }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  // 3) With HOME=/root, --allow-write, no --home, default root becomes a writable 0700 workspace owned by nobody
+  const wsEnv = { ...process.env, HOME: '/root', FIK_API_KEY: key, FIK_UI_PASSWORD: '246810' };
+  const wsArgs = args.map((a) => path.resolve(a));
+  const cWs = spawn(cmd, [...wsArgs, 'serve', '--port', String(portBase + 2), '--allow-write', '--allow-sudo'], { env: wsEnv, cwd: root, stdio: 'ignore', detached: false });
+  try {
+    await waitHealth(portBase + 2);
+    const infoWs = await apiReq(portBase + 2, 'GET', '/api/v1/host/info');
+    assert.equal(infoWs.status, 200);
+    assert.equal(infoWs.json?.hostRootWritable, true, `${label} auto workspace must be writable by nobody`);
+    assert.equal(infoWs.json?.effectiveUser, 'nobody');
+    const wsPath = String(infoWs.json?.home || '');
+    assert.ok(wsPath.startsWith('/tmp/fik-workspace'), `${label} expected /tmp/fik-workspace*, got ${wsPath}`);
+    assert.equal((await apiReq(portBase + 2, 'POST', '/api/v1/fs/write', { path: 'crud.txt', content: 'WORKS' })).status, 200, `${label} fs_write must succeed in auto workspace`);
+    const readWs = await apiReq(portBase + 2, 'GET', '/api/v1/fs/read?path=crud.txt');
+    assert.equal(readWs.status, 200);
+    assert.equal(readWs.json?.content, 'WORKS');
+    assert.equal((await apiReq(portBase + 2, 'DELETE', '/api/v1/fs/delete', { path: 'crud.txt' })).status, 200);
+    assert.equal((await apiReq(portBase + 2, 'GET', '/api/v1/fs/list?path=%2Ftmp')).status, 400, `${label} escaping auto workspace to /tmp must still be blocked`);
+  } finally {
+    try { cWs.kill('SIGTERM'); } catch { /* already exited */ }
     await new Promise((r) => setTimeout(r, 150));
     fs.rmSync(base, { recursive: true, force: true });
   }

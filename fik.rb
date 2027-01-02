@@ -80,13 +80,83 @@ rescue StandardError
   false
 end
 
-def resolve_default_host_root(no_root)
+def dir_writable_by_ids?(dir_path, uid, gid)
+  st = File.stat(dir_path)
+  return false unless st.directory?
+
+  mode = st.mode & 0o777
+  return true if st.uid == uid && (mode & 0o300) == 0o300
+  return true if st.gid == gid && (mode & 0o030) == 0o030
+
+  (mode & 0o003) == 0o003
+rescue StandardError
+  false
+end
+
+def host_root_writable?(config)
+  home = config[:home].to_s
+  return false if home.empty?
+
+  if running_as_root? && config[:no_root]
+    drop = resolve_unprivileged_ids
+    return dir_writable_by_ids?(home, drop[:uid], drop[:gid])
+  end
+  File.writable?(home) && File.executable?(home)
+rescue StandardError
+  false
+end
+
+def ensure_writable_workspace(drop)
+  preferred = '/tmp/fik-workspace'
+  uid = drop[:uid]
+  gid = drop[:gid]
+  begin
+    if File.exist?(preferred) || File.symlink?(preferred)
+      lst = File.lstat(preferred)
+      if !lst.symlink? && lst.directory? && [0, uid].include?(lst.uid)
+        File.chown(uid, gid, preferred)
+        File.chmod(0o700, preferred)
+        return preferred
+      end
+    else
+      Dir.mkdir(preferred, 0o700)
+      File.chown(uid, gid, preferred)
+      File.chmod(0o700, preferred)
+      return preferred
+    end
+  rescue StandardError
+    nil
+  end
+  begin
+    unique_dir = Dir.mktmpdir('fik-workspace-', '/tmp')
+    File.chown(uid, gid, unique_dir)
+    File.chmod(0o700, unique_dir)
+    unique_dir
+  rescue StandardError
+    ''
+  end
+end
+
+def resolve_default_host_root(no_root, read_only)
   homedir = Dir.home
   if running_as_root? && no_root && File.expand_path(homedir) == '/root'
     cwd = File.expand_path(Dir.pwd)
-    return cwd if cwd != '/' && cwd != '/root' && !cwd.start_with?('/root/') && world_accessible_dir?(cwd)
-    return '/content' if world_accessible_dir?('/content')
-    return '/tmp' if world_accessible_dir?('/tmp')
+    candidate = ''
+    if cwd != '/' && cwd != '/root' && !cwd.start_with?('/root/') && world_accessible_dir?(cwd)
+      candidate = cwd
+    elsif world_accessible_dir?('/content')
+      candidate = '/content'
+    elsif world_accessible_dir?('/tmp')
+      candidate = '/tmp'
+    end
+    unless read_only
+      drop = resolve_unprivileged_ids
+      if candidate.empty? || candidate == '/tmp' || !dir_writable_by_ids?(candidate, drop[:uid], drop[:gid])
+        ws = ensure_writable_workspace(drop)
+        return ws unless ws.empty?
+      end
+    end
+    return candidate unless candidate.empty?
   end
   homedir
 end
@@ -574,6 +644,8 @@ def run_host_info(config)
     arch: RbConfig::CONFIG['host_cpu'],
     runtime: "ruby #{RUBY_VERSION}",
     home: config[:home],
+    hostRootWritable: host_root_writable?(config),
+    effectiveUser: effective_user(config),
     mode: current_mode_label(config),
     disk: disk
   }
@@ -1255,6 +1327,13 @@ def print_banner(state)
   puts "API Key:  #{state['apiKey']}"
   puts "Header:   Authorization: Bearer #{state['apiKey']}"
   puts "Mode:     #{state['mode']}  |  Root: #{state['home']}"
+  perms = state['permissions'] || {}
+  if running_as_root? && perms['noRoot'] != false && perms['readOnly'] == false
+    drop = resolve_unprivileged_ids
+    unless dir_writable_by_ids?(state['home'].to_s, drop[:uid], drop[:gid])
+      puts "Warning:  Host root #{state['home']} is not writable by #{drop[:user]} (fs_write/fs_patch/fs_delete will fail with EACCES). Pass --home <writable-dir> or use --read-only."
+    end
+  end
   puts "Expires:  #{state['expiresAt']}  (max session lifetime)" if state['expiresAt']
   if state['backgroundMode']
     sess = state['sessionName'] ? ": #{state['sessionName']}" : ''
@@ -2544,7 +2623,7 @@ def parse_args(argv)
     i += 1
   end
   if !flags[:explicit_home] && %w[start restart serve].include?(command)
-    flags[:home] = resolve_default_host_root(flags[:no_root])
+    flags[:home] = resolve_default_host_root(flags[:no_root], flags[:read_only])
   end
   [command, flags]
 end
