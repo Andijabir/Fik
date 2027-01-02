@@ -39,12 +39,56 @@ const UI_LOCKOUT_THRESHOLD = 5;
 const UI_LOCKOUT_RESET_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_MAX_LIFETIME_MIN = 240;
 const MAX_LIFETIME_LIMIT_MIN = 1440;
-const NO_SUDO_RE = /(?:^|[;&|(\n\`]\s*)(?:sudo|su|doas|pkexec|visudo)(?=\s|$|[;&|)])/i;
-const NO_ROOT_RE = /(?:^|[;&|(\n\`]\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?=\s|$|[;&|)])|(?:\s|^)(?:\/etc|\/boot|\/sbin|\/proc|\/sys|\/dev\/(?:sd|nvme|vd|hd))(?:\/|\s|$)|rm\s+[^\n]*\s+\/(?:\s|$|\*)/i;
+const NO_SUDO_RE = /(?:^|[;&|(\n\`]\s*)(sudo|su|doas|pkexec|visudo)(?=\s|$|[;&|)])/i;
+const NO_ROOT_CMD_RE = /(?:^|[;&|(\n\`]\s*)(chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?=\s|$|[;&|)])/i;
+const NO_ROOT_SYS_PATH_RE = /(?:\s|^)(\/etc|\/boot|\/sbin|\/proc|\/sys|\/dev\/(?:sd|nvme|vd|hd))(?:\/|\s|$)/i;
+const NO_ROOT_RM_ROOT_RE = /(rm\s+[^\n]*\s+\/(?:\s|$|\*))/i;
+const SAFE_SYSINFO_TARGET_RE = /\/(?:etc\/os-release|proc\/(?:meminfo|cpuinfo|version|uptime|loadavg))(?=\s|$|[;&|)])/gi;
+const SAFE_SYSINFO_WRITE_RE = /(?:>\s*\/(?:etc\/os-release|proc\/(?:meminfo|cpuinfo|version|uptime|loadavg)))|(?:(?:^|[;&|(\n\`]\s*)(?:tee|rm|mv|cp|chmod|chown|truncate|dd|ln|sed\s+-i)\b[^;&|\n]*\/(?:etc\/os-release|proc\/(?:meminfo|cpuinfo|version|uptime|loadavg)))/i;
+const SAFE_SYSTEMCTL_VERSION_RE = /(?:^|[;&|(\n\`]\s*)systemctl\s+--version(?=\s|$|[;&|)])/gi;
 const SKIP_SEARCH_DIRS = new Set(['node_modules', '.git', '.hg', '.svn']);
 
 function isRunningAsRoot() {
   return typeof process.geteuid === 'function' && process.geteuid() === 0;
+}
+
+function getEffectiveUser(config) {
+  if (isRunningAsRoot()) {
+    return config && config.noRoot ? 'nobody' : 'root';
+  }
+  try {
+    const info = os.userInfo();
+    if (info && info.username) return info.username;
+  } catch {
+    // Fall back to numeric uid
+  }
+  return typeof process.getuid === 'function' ? String(process.getuid()) : 'unknown';
+}
+
+function isWorldAccessibleDir(dirPath) {
+  try {
+    const st = fs.statSync(dirPath);
+    return st.isDirectory() && (st.mode & 0o005) === 0o005;
+  } catch {
+    return false;
+  }
+}
+
+function resolveDefaultHostRoot(noRoot) {
+  const homedir = os.homedir();
+  if (isRunningAsRoot() && noRoot && path.resolve(homedir) === '/root') {
+    const cwd = path.resolve(process.cwd());
+    if (cwd !== '/' && cwd !== '/root' && !cwd.startsWith('/root/') && isWorldAccessibleDir(cwd)) {
+      return cwd;
+    }
+    if (isWorldAccessibleDir('/content')) {
+      return '/content';
+    }
+    if (isWorldAccessibleDir('/tmp')) {
+      return '/tmp';
+    }
+  }
+  return homedir;
 }
 
 function resolveUnprivilegedIds() {
@@ -113,7 +157,7 @@ const FS_WORKER_CODE = [
   "  const realRoot = fs.realpathSync(rootDir);",
   "  const candidate = path.resolve(realRoot, rel || '.');",
   "  const sep = path.sep;",
-  "  if (candidate !== realRoot && !candidate.startsWith(realRoot + sep)) throw new Error('Path escapes the configured host root directory.');",
+  "  if (candidate !== realRoot && !candidate.startsWith(realRoot + sep)) throw new Error('Path escapes the configured host root directory (' + realRoot + '). Pass --home <dir> to change it.');",
   "  let probe = candidate;",
   "  while (true) {",
   "    try { fs.lstatSync(probe); break; } catch { const parent = path.dirname(probe); if (parent === probe) break; probe = parent; }",
@@ -121,8 +165,8 @@ const FS_WORKER_CODE = [
   "  let probeExists = false; try { fs.lstatSync(probe); probeExists = true; } catch {}",
   "  if (probeExists) {",
   "    let realProbe;",
-  "    try { realProbe = fs.realpathSync(probe); } catch { throw new Error('Symlink target cannot be verified inside the configured host root directory.'); }",
-  "    if (realProbe !== realRoot && !realProbe.startsWith(realRoot + sep)) throw new Error('Symlink escapes the configured host root directory.');",
+  "    try { realProbe = fs.realpathSync(probe); } catch { throw new Error('Symlink target cannot be verified inside the configured host root directory (' + realRoot + ').'); }",
+  "    if (realProbe !== realRoot && !realProbe.startsWith(realRoot + sep)) throw new Error('Symlink escapes the configured host root directory (' + realRoot + '). Pass --home <dir> to change it.');",
   "  }",
   "  return { realRoot, target: candidate };",
   "}",
@@ -212,7 +256,7 @@ const FS_WORKER_CODE = [
   "  throw new Error('Unknown worker op: ' + op);",
   "}",
   "try { process.stdout.write(JSON.stringify({ ok: true, result: run() })); }",
-  "catch (e) { process.stdout.write(JSON.stringify({ ok: false, error: e && e.message ? e.message : String(e) })); }"
+  "catch (e) { const msg = e && e.message ? e.message : String(e); const extra = (e && (e.code === 'EACCES' || e.code === 'EPERM')) ? ' (host root: ' + req.home + ', effective user: nobody; pass --home <dir> to change it or disable no-root)' : ''; process.stdout.write(JSON.stringify({ ok: false, error: msg + extra })); }"
 ].join('\n');
 
 function runFsOpAsDropped(config, op, args) {
@@ -361,6 +405,7 @@ function parseArgs(argv) {
     showKey: false,
     port: 0,
     home: os.homedir(),
+    explicitHome: false,
     daemon: false,
     key: '',
     logTarget: 'audit',
@@ -413,6 +458,7 @@ function parseArgs(argv) {
       flags.port = p;
     } else if (token === '--home' && args[i + 1]) {
       flags.home = path.resolve(args[++i]);
+      flags.explicitHome = true;
     } else if (token === '--key' && args[i + 1]) {
       flags.key = args[++i];
     } else if (token === '-h' || token === '--help') {
@@ -422,6 +468,10 @@ function parseArgs(argv) {
     } else {
       throw new Error(`Unknown argument: ${token}. Run "fik help" for usage.`);
     }
+  }
+
+  if (!flags.explicitHome && (command === 'start' || command === 'restart' || command === 'serve')) {
+    flags.home = resolveDefaultHostRoot(flags.noRoot);
   }
 
   return { command, flags };
@@ -531,16 +581,32 @@ function currentModeLabel(config) {
 }
 
 function checkShellPolicy(config, command) {
-  if (config.noSudo && NO_SUDO_RE.test(command)) {
-    return 'Command blocked by no-sudo policy.';
+  if (config.noSudo) {
+    const sudoMatch = NO_SUDO_RE.exec(command);
+    if (sudoMatch) {
+      return `Command blocked by no-sudo policy (matched command: ${sudoMatch[1]}).`;
+    }
   }
   if (config.noRoot) {
-    if (NO_ROOT_RE.test(command)) {
-      return 'Command blocked by no-root policy.';
+    let sanitized = command.replace(SAFE_SYSTEMCTL_VERSION_RE, (m) => m.replace(/systemctl\s+--version/i, 'true'));
+    if (SAFE_SYSINFO_WRITE_RE.test(command)) {
+      return 'Command blocked by no-root policy (matched write to protected system path).';
+    }
+    sanitized = sanitized.replace(SAFE_SYSINFO_TARGET_RE, '__SAFE_SYSINFO__');
+    const cmdMatch = NO_ROOT_CMD_RE.exec(sanitized);
+    if (cmdMatch) {
+      return `Command blocked by no-root policy (matched command: ${cmdMatch[1]}).`;
+    }
+    const pathMatch = NO_ROOT_SYS_PATH_RE.exec(sanitized);
+    if (pathMatch) {
+      return `Command blocked by no-root policy (matched path: ${pathMatch[1]}).`;
+    }
+    if (NO_ROOT_RM_ROOT_RE.test(sanitized)) {
+      return 'Command blocked by no-root policy (matched pattern: rm /).';
     }
     const homeNorm = path.resolve(config.home || os.homedir());
-    if (homeNorm !== '/root' && !homeNorm.startsWith('/root/') && /(?:^|\s)\/root(?:\/|\s|$)/.test(command)) {
-      return 'Command blocked by no-root policy.';
+    if (homeNorm !== '/root' && !homeNorm.startsWith('/root/') && /(?:^|\s)\/root(?:\/|\s|$)/.test(sanitized)) {
+      return `Command blocked by no-root policy (matched path: /root outside host root ${homeNorm}).`;
     }
   }
   return '';
@@ -565,7 +631,7 @@ function resolveConfinedPath(rootDir, userPath = '.') {
   const candidate = path.resolve(realRoot, rel);
 
   if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
-    throw new Error('Path escapes the configured host root directory.');
+    throw new Error(`Path escapes the configured host root directory (${realRoot}). Pass --home <dir> to change it.`);
   }
 
   // Verify symlinks for existing paths or nearest existing parent directory (including dangling symlinks)
@@ -588,10 +654,10 @@ function resolveConfinedPath(rootDir, userPath = '.') {
     try {
       realProbe = fs.realpathSync(probe);
     } catch {
-      throw new Error('Symlink target cannot be verified inside the configured host root directory.');
+      throw new Error(`Symlink target cannot be verified inside the configured host root directory (${realRoot}). Pass --home <dir> to change it.`);
     }
     if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
-      throw new Error('Symlink escapes the configured host root directory.');
+      throw new Error(`Symlink escapes the configured host root directory (${realRoot}). Pass --home <dir> to change it.`);
     }
   }
 
@@ -1391,7 +1457,8 @@ function getClientIp(req) {
 function appendAuditLog(entry) {
   try {
     ensureDirs();
-    const line = `${new Date().toISOString()} ${entry.status} ${entry.durationMs}ms ${sanitizeLogToken(entry.method, 12)} ${sanitizeLogToken(entry.pathname, 120)} ${sanitizeLogToken(entry.detail, 80)} ${sanitizeLogToken(entry.ip, 64)}\n`;
+    const extra = entry.meta ? ` ${entry.meta}` : '';
+    const line = `${new Date().toISOString()} ${entry.status} ${entry.durationMs}ms ${sanitizeLogToken(entry.method, 12)} ${sanitizeLogToken(entry.pathname, 120)} ${sanitizeLogToken(entry.detail, 80)} ${sanitizeLogToken(entry.ip, 64)}${extra}\n`;
     fs.appendFileSync(AUDIT_LOG_FILE, line, { encoding: 'utf8', mode: 0o600 });
   } catch {
     // Audit logging must never crash request handling
@@ -1674,7 +1741,7 @@ function renderWebUiHtml() {
     </div>
 
     <div id="pw-warn" class="notice hidden" role="status">
-      <strong>Password change required.</strong> Enter your 6-digit startup code in step 1, then create and confirm a password of at least 6 characters to unlock controls and logs.
+      <strong>Startup code accepted.</strong> Create your admin account to unlock permissions, keepalive controls, and request logs.
     </div>
 
     <div class="grid">
@@ -1747,14 +1814,21 @@ function renderWebUiHtml() {
           <h2 id="pw-heading">Change password</h2>
           <p id="pw-sub" class="sub">Stored as a salted SHA-256 hash in memory only.</p>
           <form id="pw-form" style="margin-top:14px">
-            <div class="field">
+            <div id="pw-name-field" class="field hidden">
+              <div class="field-label">
+                <label for="pw-name">1. Name</label>
+                <span class="field-hint">Display only (not needed on login)</span>
+              </div>
+              <input id="pw-name" type="text" maxlength="48" autocomplete="name" placeholder="e.g. Andi" />
+            </div>
+            <div id="pw-cur-field" class="field">
               <div class="field-label">
                 <label id="pw-cur-label" for="pw-cur">Current password</label>
                 <span id="pw-cur-hint" class="field-hint">Verify identity</span>
               </div>
-              <input id="pw-cur" type="password" autocomplete="current-password" placeholder="Enter current password" required />
+              <input id="pw-cur" type="password" autocomplete="current-password" placeholder="Enter current password" />
             </div>
-            <div class="pw-divider" aria-hidden="true"></div>
+            <div id="pw-divider" class="pw-divider" aria-hidden="true"></div>
             <div class="field">
               <div class="field-label">
                 <label id="pw-new-label" for="pw-new">New password</label>
@@ -1836,6 +1910,7 @@ function renderWebUiHtml() {
   let statusFilter = 'all';
   let expandedKey = '';
   let confirmState = 'none';
+  let isSetupMode = false;
   let stopped = false;
   let timer = null;
   const PERM_KEYS = ['readOnly', 'noShell', 'noSudo', 'noRoot'];
@@ -1977,8 +2052,12 @@ function renderWebUiHtml() {
     if (grid) grid.classList.remove('hidden');
     $('refresh-all').disabled = false;
     $('title').textContent = 'fik v' + state.version + ' · ' + state.mode;
-    const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
-    if (state.privilegesDropped) metaParts.push('OS user: nobody');
+    const metaParts = [];
+    if (state.adminName) metaParts.push('Admin: ' + state.adminName);
+    metaParts.push('Root: ' + state.home);
+    metaParts.push('MCP: ' + (state.mcpUrl || '/mcp'));
+    if (state.effectiveUser) metaParts.push('OS user: ' + state.effectiveUser);
+    else if (state.privilegesDropped) metaParts.push('OS user: nobody');
     if (state.expiresAt) metaParts.push('Expires: ' + formatUtcTime(state.expiresAt) + ' UTC');
     const metaEl = $('meta');
     metaEl.textContent = '';
@@ -1995,21 +2074,26 @@ function renderWebUiHtml() {
       sp.textContent = part;
       metaEl.appendChild(sp);
     });
+    isSetupMode = mustChange;
     $('pw-warn').classList.toggle('hidden', !mustChange);
     $('perm-card').classList.toggle('hidden', mustChange);
     $('ka-section').classList.toggle('hidden', mustChange);
     $('logs-card').classList.toggle('hidden', mustChange);
     $('stop-wrap').classList.toggle('hidden', mustChange);
-    $('pw-heading').textContent = mustChange ? 'Set your password' : 'Change password';
+    $('pw-name-field').classList.toggle('hidden', !mustChange);
+    $('pw-name').required = mustChange;
+    $('pw-cur-field').classList.toggle('hidden', mustChange);
+    $('pw-cur').required = !mustChange;
+    $('pw-divider').classList.toggle('hidden', mustChange);
+    $('pw-heading').textContent = mustChange ? 'Create admin account' : 'Change password';
     $('pw-sub').textContent = mustChange
-      ? 'Verify the 6-digit startup code once, then choose and confirm your new password.'
+      ? 'Name is for display only — sign in later using your password.'
       : 'Stored as a salted SHA-256 hash in memory only.';
-    $('pw-cur-label').textContent = mustChange ? '1. 6-digit startup code' : 'Current password';
-    $('pw-cur-hint').textContent = mustChange ? 'From terminal banner' : 'Verify identity';
-    $('pw-cur').placeholder = mustChange ? 'e.g. 482910' : 'Enter current password';
-    $('pw-new-label').textContent = mustChange ? '2. New password' : 'New password';
-    $('pw-confirm-label').textContent = mustChange ? '3. Confirm new password' : 'Confirm new password';
-    $('pw-submit').textContent = mustChange ? 'Set password & unlock' : 'Update password';
+    $('pw-new-label').textContent = mustChange ? '2. Password' : 'New password';
+    $('pw-confirm-label').textContent = mustChange ? '3. Confirm password' : 'Confirm new password';
+    $('pw-new').placeholder = mustChange ? 'Choose a password' : 'Choose a new password';
+    $('pw-confirm').placeholder = mustChange ? 'Re-enter password' : 'Re-enter new password';
+    $('pw-submit').textContent = mustChange ? 'Create account & unlock' : 'Update password';
     for (const k of PERM_KEYS) {
       $('perm-' + k).checked = !!(state.permissions && state.permissions[k]);
     }
@@ -2184,6 +2268,9 @@ function renderWebUiHtml() {
         addDetailItem(grid, 'HTTP Status', e.blocked ? code + ' (Blocked)' : code, false, isBad);
         addDetailItem(grid, 'Duration', e.durationMs !== undefined ? e.durationMs + 'ms' : '-', false, false);
         addDetailItem(grid, 'Client IP', e.ip || '-', false, false);
+        addDetailItem(grid, 'Mode', e.mode || '-', false, false);
+        addDetailItem(grid, 'Host Root', e.hostRoot || '-', false, false);
+        addDetailItem(grid, 'Effective User', e.effectiveUser || '-', false, false);
         addDetailItem(grid, 'Command / Path', e.command || '-', true, false);
         if (e.error) {
           addDetailItem(grid, 'Error / Block Reason', e.error, true, true);
@@ -2280,7 +2367,7 @@ function renderWebUiHtml() {
   $('export-csv').addEventListener('click', () => {
     const rows = getFilteredLogs();
     if (!rows.length) return;
-    const header = ['timestamp_utc', 'action', 'command_or_path', 'status', 'blocked', 'duration_ms', 'client_ip', 'error'];
+    const header = ['timestamp_utc', 'action', 'command_or_path', 'status', 'blocked', 'duration_ms', 'client_ip', 'mode', 'read_only', 'no_root', 'host_root', 'effective_user', 'error'];
     const lines = [header.join(',')];
     for (const e of rows) {
       lines.push([
@@ -2291,6 +2378,11 @@ function renderWebUiHtml() {
         e.blocked ? 'true' : 'false',
         e.durationMs !== undefined ? e.durationMs : '',
         e.ip || '',
+        e.mode || '',
+        e.readOnly === undefined ? '' : (e.readOnly ? 'true' : 'false'),
+        e.noRoot === undefined ? '' : (e.noRoot ? 'true' : 'false'),
+        e.hostRoot || '',
+        e.effectiveUser || '',
         e.error || '',
       ].map(csvCell).join(','));
     }
@@ -2355,21 +2447,29 @@ function renderWebUiHtml() {
 
   $('pw-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
     const conf = $('pw-confirm').value;
     if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
     if (nw !== conf) { setMsg('pw-msg', 'New passwords do not match.', true); return; }
+    const payload = { newPassword: nw };
+    if (isSetupMode) {
+      const name = $('pw-name').value.trim();
+      if (!name) { setMsg('pw-msg', 'Please enter a display name.', true); return; }
+      payload.adminName = name;
+    } else {
+      payload.currentPassword = $('pw-cur').value;
+    }
     const btn = $('pw-submit');
     if (btn) btn.disabled = true;
-    const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
+    const r = await api('/ui/api/password', { method: 'POST', body: payload });
     if (btn) btn.disabled = false;
-    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
+    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to update password.', true); return; }
+    $('pw-name').value = '';
     $('pw-cur').value = '';
     $('pw-new').value = '';
     $('pw-confirm').value = '';
     csrf = r.data.csrf || csrf;
-    setMsg('pw-msg', 'Password updated.', false);
+    setMsg('pw-msg', isSetupMode ? 'Admin account created.' : 'Password updated.', false);
     const ok = await loadState();
     if (ok) await loadLogs();
   });
@@ -2472,6 +2572,8 @@ async function buildUiStatePayload(config, runtime, csrf, mustChangePassword) {
     },
     runningAsRoot: isRoot,
     privilegesDropped: isRoot && Boolean(config.noRoot),
+    effectiveUser: getEffectiveUser(config),
+    adminName: runtime.adminName || '',
     passwordChanged: Boolean(runtime.passwordChanged),
     mustChangePassword: Boolean(mustChangePassword),
     minPasswordLength: UI_MIN_PASSWORD_LEN,
@@ -2506,6 +2608,7 @@ function createServer(config, runtime) {
     uiSalt: crypto.randomBytes(16).toString('hex'),
     uiPassHash: '',
     passwordChanged: false,
+    adminName: '',
     startupCodeExpiresAt: nowInit + parseStartupCodeTtlMs(),
     sessionStartedAt: nowInit,
     sessionExpiresAt: nowInit + parseMaxLifetimeMs({ maxLifetimeMin: DEFAULT_MAX_LIFETIME_MIN }),
@@ -2539,6 +2642,9 @@ function createServer(config, runtime) {
       const nowIso = new Date().toISOString();
       const durationMs = Math.max(0, Date.now() - startedAt);
       const logDetail = cmdSummary ? `${detail} ${cmdSummary}` : detail;
+      const modeLabel = currentModeLabel(config);
+      const effUser = getEffectiveUser(config);
+      const metaStr = `mode=${sanitizeLogToken(modeLabel.replace(/\s+/g, ''), 40)} root=${sanitizeLogToken(config.home, 80)} user=${sanitizeLogToken(effUser, 32)}`;
       appendAuditLog({
         status: res.statusCode,
         durationMs,
@@ -2546,6 +2652,7 @@ function createServer(config, runtime) {
         pathname,
         detail: logDetail,
         ip,
+        meta: metaStr,
       });
       recordActivity(rt, {
         time: nowIso,
@@ -2558,6 +2665,11 @@ function createServer(config, runtime) {
         blocked: Boolean(blockedErr),
         error: blockedErr || '',
         ip,
+        mode: modeLabel,
+        readOnly: Boolean(config.readOnly),
+        noRoot: Boolean(config.noRoot),
+        hostRoot: config.home,
+        effectiveUser: effUser,
       });
     });
 
@@ -2634,18 +2746,30 @@ function createServer(config, runtime) {
             return sendJson(res, 429, { error: `Too many failed attempts. Locked for ${retryAfter} seconds.` });
           }
           const body = await readJsonBody(req);
-          if (!verifyUiPassword(rt, body.currentPassword)) {
-            recordGlobalAuthFailure(rt);
-            const lockWait = checkGlobalLockout(rt);
-            if (lockWait > 0) {
-              res.setHeader('Retry-After', String(lockWait));
-              return sendJson(res, 429, { error: `Too many failed attempts. Locked for ${lockWait} seconds.` });
+          const canSkipCurrent = sess.mustChangePassword && !rt.passwordChanged && typeof body.currentPassword !== 'string';
+          if (!canSkipCurrent) {
+            if (!verifyUiPassword(rt, body.currentPassword)) {
+              recordGlobalAuthFailure(rt);
+              const lockWait = checkGlobalLockout(rt);
+              if (lockWait > 0) {
+                res.setHeader('Retry-After', String(lockWait));
+                return sendJson(res, 429, { error: `Too many failed attempts. Locked for ${lockWait} seconds.` });
+              }
+              return sendJson(res, 401, { error: 'Current password is incorrect.' });
             }
-            return sendJson(res, 401, { error: 'Current password is incorrect.' });
           }
           const nextPw = typeof body.newPassword === 'string' ? body.newPassword : '';
           if (nextPw.length < UI_MIN_PASSWORD_LEN || nextPw.length > 128) {
             return sendJson(res, 400, { error: `New password must be ${UI_MIN_PASSWORD_LEN}-128 characters.` });
+          }
+          if (typeof body.adminName === 'string') {
+            const cleanedName = body.adminName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 48);
+            if (!cleanedName) {
+              return sendJson(res, 400, { error: 'Display name cannot be empty.' });
+            }
+            rt.adminName = cleanedName;
+          } else if (!rt.adminName) {
+            rt.adminName = 'admin';
           }
           resetGlobalAuthFailures(rt);
           rt.uiSalt = crypto.randomBytes(16).toString('hex');
@@ -2657,7 +2781,7 @@ function createServer(config, runtime) {
           rt.uiSessions.set(sess.token, { csrf: newCsrf, mustChangePassword: false, expiresAt: Date.now() + UI_SESSION_TTL_MS });
           const st = readState();
           if (st) { st.uiPasswordChanged = true; writeState(st); }
-          return sendJson(res, 200, { ok: true, csrf: newCsrf, mustChangePassword: false });
+          return sendJson(res, 200, { ok: true, csrf: newCsrf, mustChangePassword: false, adminName: rt.adminName });
         }
 
         if (sess.mustChangePassword) {
@@ -3301,6 +3425,7 @@ async function runServeDaemon(flags) {
     uiSalt: crypto.randomBytes(16).toString('hex'),
     uiPassHash: '',
     passwordChanged: false,
+    adminName: '',
     startupCodeExpiresAt: nowInit + parseStartupCodeTtlMs(),
     sessionStartedAt: nowInit,
     sessionExpiresAt: nowInit + maxLifetimeMs,

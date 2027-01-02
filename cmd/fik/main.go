@@ -57,10 +57,18 @@ var (
 	uapiKeyRe         = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	tunnelURLRe       = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
 	procLineRe        = regexp.MustCompile(`^(\d+)\s+(\S+)\s+(\S+)\s+(.*)$`)
-	noSudoRe          = regexp.MustCompile(`(?i)(?:^|[;&|(\n\x60]\s*)(?:sudo|su|doas|pkexec|visudo)(?:$|\s|[;&|)])`)
-	noRootRe          = regexp.MustCompile(`(?i)(?:^|[;&|(\n\x60]\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?:$|\s|[;&|)])|(?:\s|^)(?:/etc|/boot|/sbin|/proc|/sys|/dev/(?:sd|nvme|vd|hd))(?:/|\s|$)|rm\s+[^\n]*\s+/(?:\s|$|\*)`)
-	noRootPathRe      = regexp.MustCompile(`(?:^|\s)/root(?:/|\s|$)`)
-	skipSearchDirs    = map[string]bool{"node_modules": true, ".git": true, ".hg": true, ".svn": true}
+	noSudoRe              = regexp.MustCompile(`(?i)(?:^|[;&|(\n\x60]\s*)(sudo|su|doas|pkexec|visudo)(?:$|\s|[;&|)])`)
+	noRootCmdRe           = regexp.MustCompile(`(?i)(?:^|[;&|(\n\x60]\s*)(chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?:$|\s|[;&|)])`)
+	noRootSysPathRe       = regexp.MustCompile(`(?i)(?:\s|^)(/etc|/boot|/sbin|/proc|/sys|/dev/(?:sd|nvme|vd|hd))(?:/|\s|$)`)
+	noRootRmRootRe        = regexp.MustCompile(`(?i)(rm\s+[^\n]*\s+/(?:\s|$|\*))`)
+	safeSysinfoTargetRe   = regexp.MustCompile(`(?i)/(?:etc/os-release|proc/(?:meminfo|cpuinfo|version|uptime|loadavg))(?:\s|$|[;&|)])`)
+	safeSysinfoWriteRe    = regexp.MustCompile(`(?i)(?:>\s*/(?:etc/os-release|proc/(?:meminfo|cpuinfo|version|uptime|loadavg)))|(?:(?:^|[;&|(\n\x60]\s*)(?:tee|rm|mv|cp|chmod|chown|truncate|dd|ln|sed\s+-i)\b[^;&|\n]*/(?:etc/os-release|proc/(?:meminfo|cpuinfo|version|uptime|loadavg)))`)
+	safeSystemctlVerRe    = regexp.MustCompile(`(?i)(?:^|[;&|(\n\x60]\s*)systemctl\s+--version(?:\s|$|[;&|)])`)
+	systemctlVerInlineRe  = regexp.MustCompile(`(?i)systemctl\s+--version`)
+	whitespaceRe          = regexp.MustCompile(`\s+`)
+	ctrlCharRe            = regexp.MustCompile(`[\x00-\x1f\x7f]`)
+	noRootPathRe          = regexp.MustCompile(`(?:^|\s)/root(?:/|\s|$)`)
+	skipSearchDirs        = map[string]bool{"node_modules": true, ".git": true, ".hg": true, ".svn": true}
 	fikDirPath        string
 	binDirPath        string
 	stateFilePath     string
@@ -103,6 +111,7 @@ type flags struct {
 	BgChild        bool
 	ShowKey        bool
 	Port           int
+	ExplicitHome   bool
 	Home           string
 	Key            string
 	LogTarget      string
@@ -149,9 +158,14 @@ type activityEntry struct {
 	Path       string `json:"path"`
 	Action     string `json:"action"`
 	Command    string `json:"command"`
-	Blocked    bool   `json:"blocked"`
-	Error      string `json:"error"`
-	IP         string `json:"ip"`
+	Blocked       bool   `json:"blocked"`
+	Error         string `json:"error"`
+	IP            string `json:"ip"`
+	Mode          string `json:"mode"`
+	ReadOnly      bool   `json:"readOnly"`
+	NoRoot        bool   `json:"noRoot"`
+	HostRoot      string `json:"hostRoot"`
+	EffectiveUser string `json:"effectiveUser"`
 }
 
 type dropIDs struct {
@@ -188,6 +202,7 @@ type runtimeState struct {
 	uiSalt               string
 	uiPassHash           string
 	passwordChanged      bool
+	adminName            string
 	startupCodeExpiresAt time.Time
 	uiSessions           map[string]uiSession
 	authFailCount        int
@@ -386,6 +401,46 @@ func (rt *runtimeState) getUISession(r *http.Request) (string, uiSession, bool) 
 
 func isRunningAsRoot() bool {
 	return os.Geteuid() == 0
+}
+
+func getEffectiveUser(cfg config) string {
+	if isRunningAsRoot() {
+		if cfg.NoRoot {
+			return "nobody"
+		}
+		return "root"
+	}
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return strconv.Itoa(os.Getuid())
+}
+
+func isWorldAccessibleDir(dirPath string) bool {
+	st, err := os.Stat(dirPath)
+	if err != nil {
+		return false
+	}
+	return st.IsDir() && (st.Mode().Perm()&0o005) == 0o005
+}
+
+func resolveDefaultHostRoot(noRoot bool) string {
+	home, _ := os.UserHomeDir()
+	if isRunningAsRoot() && noRoot && filepath.Clean(home) == "/root" {
+		if cwd, err := os.Getwd(); err == nil {
+			cwd = filepath.Clean(cwd)
+			if cwd != "/" && cwd != "/root" && !strings.HasPrefix(cwd, "/root/") && isWorldAccessibleDir(cwd) {
+				return cwd
+			}
+		}
+		if isWorldAccessibleDir("/content") {
+			return "/content"
+		}
+		if isWorldAccessibleDir("/tmp") {
+			return "/tmp"
+		}
+	}
+	return home
 }
 
 func resolveUnprivilegedIDs() (dropIDs, error) {
@@ -604,20 +659,41 @@ func currentModeLabel(cfg config) string {
 }
 
 func checkShellPolicy(cfg config, command string) string {
-	if cfg.NoSudo && noSudoRe.MatchString(command) {
-		return "Command blocked by no-sudo policy."
+	if cfg.NoSudo {
+		if m := noSudoRe.FindStringSubmatch(command); len(m) > 1 {
+			return fmt.Sprintf("Command blocked by no-sudo policy (matched command: %s).", m[1])
+		}
 	}
 	if cfg.NoRoot {
-		if noRootRe.MatchString(command) {
-			return "Command blocked by no-root policy."
+		sanitized := safeSystemctlVerRe.ReplaceAllStringFunc(command, func(match string) string {
+			return systemctlVerInlineRe.ReplaceAllString(match, "true")
+		})
+		if safeSysinfoWriteRe.MatchString(command) {
+			return "Command blocked by no-root policy (matched write to protected system path)."
+		}
+		sanitized = safeSysinfoTargetRe.ReplaceAllStringFunc(sanitized, func(match string) string {
+			last := match[len(match)-1]
+			if last == ' ' || last == '\t' || last == '\n' || last == ';' || last == '&' || last == '|' || last == ')' {
+				return "__SAFE_SYSINFO__" + string(last)
+			}
+			return "__SAFE_SYSINFO__"
+		})
+		if m := noRootCmdRe.FindStringSubmatch(sanitized); len(m) > 1 {
+			return fmt.Sprintf("Command blocked by no-root policy (matched command: %s).", m[1])
+		}
+		if m := noRootSysPathRe.FindStringSubmatch(sanitized); len(m) > 1 {
+			return fmt.Sprintf("Command blocked by no-root policy (matched path: %s).", m[1])
+		}
+		if noRootRmRootRe.MatchString(sanitized) {
+			return "Command blocked by no-root policy (matched pattern: rm /)."
 		}
 		home := cfg.Home
 		if home == "" {
 			home, _ = os.UserHomeDir()
 		}
 		homeNorm := filepath.Clean(home)
-		if homeNorm != "/root" && !strings.HasPrefix(homeNorm, "/root/") && noRootPathRe.MatchString(command) {
-			return "Command blocked by no-root policy."
+		if homeNorm != "/root" && !strings.HasPrefix(homeNorm, "/root/") && noRootPathRe.MatchString(sanitized) {
+			return fmt.Sprintf("Command blocked by no-root policy (matched path: /root outside host root %s).", homeNorm)
 		}
 	}
 	return ""
@@ -649,7 +725,7 @@ func resolveConfinedPath(rootDir, rel string) (string, string, error) {
 	}
 	candidate = filepath.Clean(candidate)
 	if candidate != realRoot && !strings.HasPrefix(candidate, realRoot+string(filepath.Separator)) {
-		return "", "", errors.New("path escapes the configured host root directory")
+		return "", "", fmt.Errorf("Path escapes the configured host root directory (%s). Pass --home <dir> to change it.", realRoot)
 	}
 
 	probe := candidate
@@ -666,10 +742,10 @@ func resolveConfinedPath(rootDir, rel string) (string, string, error) {
 	if _, statErr := os.Lstat(probe); statErr == nil {
 		realProbe, err := filepath.EvalSymlinks(probe)
 		if err != nil {
-			return "", "", errors.New("symlink target cannot be verified inside the configured host root directory")
+			return "", "", fmt.Errorf("Symlink target cannot be verified inside the configured host root directory (%s). Pass --home <dir> to change it.", realRoot)
 		}
 		if realProbe != realRoot && !strings.HasPrefix(realProbe, realRoot+string(filepath.Separator)) {
-			return "", "", errors.New("symlink escapes the configured host root directory")
+			return "", "", fmt.Errorf("Symlink escapes the configured host root directory (%s). Pass --home <dir> to change it.", realRoot)
 		}
 	}
 	return realRoot, candidate, nil
@@ -761,7 +837,11 @@ func runFsWorker() error {
 	}
 	resp := fsWorkerResponse{OK: err == nil, Result: res}
 	if err != nil {
-		resp.Error = err.Error()
+		if errors.Is(err, os.ErrPermission) {
+			resp.Error = fmt.Sprintf("%s (host root: %s, effective user: nobody; pass --home <dir> to change it or disable no-root)", err.Error(), req.Home)
+		} else {
+			resp.Error = err.Error()
+		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(resp)
 }
@@ -1701,7 +1781,7 @@ func renderWebUIHTML() string {
     </div>
 
     <div id="pw-warn" class="notice hidden" role="status">
-      <strong>Password change required.</strong> Enter your 6-digit startup code in step 1, then create and confirm a password of at least 6 characters to unlock controls and logs.
+      <strong>Startup code accepted.</strong> Create your admin account to unlock permissions, keepalive controls, and request logs.
     </div>
 
     <div class="grid">
@@ -1774,14 +1854,21 @@ func renderWebUIHTML() string {
           <h2 id="pw-heading">Change password</h2>
           <p id="pw-sub" class="sub">Stored as a salted SHA-256 hash in memory only.</p>
           <form id="pw-form" style="margin-top:14px">
-            <div class="field">
+            <div id="pw-name-field" class="field hidden">
+              <div class="field-label">
+                <label for="pw-name">1. Name</label>
+                <span class="field-hint">Display only (not needed on login)</span>
+              </div>
+              <input id="pw-name" type="text" maxlength="48" autocomplete="name" placeholder="e.g. Andi" />
+            </div>
+            <div id="pw-cur-field" class="field">
               <div class="field-label">
                 <label id="pw-cur-label" for="pw-cur">Current password</label>
                 <span id="pw-cur-hint" class="field-hint">Verify identity</span>
               </div>
-              <input id="pw-cur" type="password" autocomplete="current-password" placeholder="Enter current password" required />
+              <input id="pw-cur" type="password" autocomplete="current-password" placeholder="Enter current password" />
             </div>
-            <div class="pw-divider" aria-hidden="true"></div>
+            <div id="pw-divider" class="pw-divider" aria-hidden="true"></div>
             <div class="field">
               <div class="field-label">
                 <label id="pw-new-label" for="pw-new">New password</label>
@@ -1863,6 +1950,7 @@ func renderWebUIHTML() string {
   let statusFilter = 'all';
   let expandedKey = '';
   let confirmState = 'none';
+  let isSetupMode = false;
   let stopped = false;
   let timer = null;
   const PERM_KEYS = ['readOnly', 'noShell', 'noSudo', 'noRoot'];
@@ -2004,8 +2092,12 @@ func renderWebUIHTML() string {
     if (grid) grid.classList.remove('hidden');
     $('refresh-all').disabled = false;
     $('title').textContent = 'fik v' + state.version + ' · ' + state.mode;
-    const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
-    if (state.privilegesDropped) metaParts.push('OS user: nobody');
+    const metaParts = [];
+    if (state.adminName) metaParts.push('Admin: ' + state.adminName);
+    metaParts.push('Root: ' + state.home);
+    metaParts.push('MCP: ' + (state.mcpUrl || '/mcp'));
+    if (state.effectiveUser) metaParts.push('OS user: ' + state.effectiveUser);
+    else if (state.privilegesDropped) metaParts.push('OS user: nobody');
     if (state.expiresAt) metaParts.push('Expires: ' + formatUtcTime(state.expiresAt) + ' UTC');
     const metaEl = $('meta');
     metaEl.textContent = '';
@@ -2022,21 +2114,26 @@ func renderWebUIHTML() string {
       sp.textContent = part;
       metaEl.appendChild(sp);
     });
+    isSetupMode = mustChange;
     $('pw-warn').classList.toggle('hidden', !mustChange);
     $('perm-card').classList.toggle('hidden', mustChange);
     $('ka-section').classList.toggle('hidden', mustChange);
     $('logs-card').classList.toggle('hidden', mustChange);
     $('stop-wrap').classList.toggle('hidden', mustChange);
-    $('pw-heading').textContent = mustChange ? 'Set your password' : 'Change password';
+    $('pw-name-field').classList.toggle('hidden', !mustChange);
+    $('pw-name').required = mustChange;
+    $('pw-cur-field').classList.toggle('hidden', mustChange);
+    $('pw-cur').required = !mustChange;
+    $('pw-divider').classList.toggle('hidden', mustChange);
+    $('pw-heading').textContent = mustChange ? 'Create admin account' : 'Change password';
     $('pw-sub').textContent = mustChange
-      ? 'Verify the 6-digit startup code once, then choose and confirm your new password.'
+      ? 'Name is for display only — sign in later using your password.'
       : 'Stored as a salted SHA-256 hash in memory only.';
-    $('pw-cur-label').textContent = mustChange ? '1. 6-digit startup code' : 'Current password';
-    $('pw-cur-hint').textContent = mustChange ? 'From terminal banner' : 'Verify identity';
-    $('pw-cur').placeholder = mustChange ? 'e.g. 482910' : 'Enter current password';
-    $('pw-new-label').textContent = mustChange ? '2. New password' : 'New password';
-    $('pw-confirm-label').textContent = mustChange ? '3. Confirm new password' : 'Confirm new password';
-    $('pw-submit').textContent = mustChange ? 'Set password & unlock' : 'Update password';
+    $('pw-new-label').textContent = mustChange ? '2. Password' : 'New password';
+    $('pw-confirm-label').textContent = mustChange ? '3. Confirm password' : 'Confirm new password';
+    $('pw-new').placeholder = mustChange ? 'Choose a password' : 'Choose a new password';
+    $('pw-confirm').placeholder = mustChange ? 'Re-enter password' : 'Re-enter new password';
+    $('pw-submit').textContent = mustChange ? 'Create account & unlock' : 'Update password';
     for (const k of PERM_KEYS) {
       $('perm-' + k).checked = !!(state.permissions && state.permissions[k]);
     }
@@ -2211,6 +2308,9 @@ func renderWebUIHTML() string {
         addDetailItem(grid, 'HTTP Status', e.blocked ? code + ' (Blocked)' : code, false, isBad);
         addDetailItem(grid, 'Duration', e.durationMs !== undefined ? e.durationMs + 'ms' : '-', false, false);
         addDetailItem(grid, 'Client IP', e.ip || '-', false, false);
+        addDetailItem(grid, 'Mode', e.mode || '-', false, false);
+        addDetailItem(grid, 'Host Root', e.hostRoot || '-', false, false);
+        addDetailItem(grid, 'Effective User', e.effectiveUser || '-', false, false);
         addDetailItem(grid, 'Command / Path', e.command || '-', true, false);
         if (e.error) {
           addDetailItem(grid, 'Error / Block Reason', e.error, true, true);
@@ -2307,7 +2407,7 @@ func renderWebUIHTML() string {
   $('export-csv').addEventListener('click', () => {
     const rows = getFilteredLogs();
     if (!rows.length) return;
-    const header = ['timestamp_utc', 'action', 'command_or_path', 'status', 'blocked', 'duration_ms', 'client_ip', 'error'];
+    const header = ['timestamp_utc', 'action', 'command_or_path', 'status', 'blocked', 'duration_ms', 'client_ip', 'mode', 'read_only', 'no_root', 'host_root', 'effective_user', 'error'];
     const lines = [header.join(',')];
     for (const e of rows) {
       lines.push([
@@ -2318,6 +2418,11 @@ func renderWebUIHTML() string {
         e.blocked ? 'true' : 'false',
         e.durationMs !== undefined ? e.durationMs : '',
         e.ip || '',
+        e.mode || '',
+        e.readOnly === undefined ? '' : (e.readOnly ? 'true' : 'false'),
+        e.noRoot === undefined ? '' : (e.noRoot ? 'true' : 'false'),
+        e.hostRoot || '',
+        e.effectiveUser || '',
         e.error || '',
       ].map(csvCell).join(','));
     }
@@ -2382,21 +2487,29 @@ func renderWebUIHTML() string {
 
   $('pw-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
     const conf = $('pw-confirm').value;
     if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
     if (nw !== conf) { setMsg('pw-msg', 'New passwords do not match.', true); return; }
+    const payload = { newPassword: nw };
+    if (isSetupMode) {
+      const name = $('pw-name').value.trim();
+      if (!name) { setMsg('pw-msg', 'Please enter a display name.', true); return; }
+      payload.adminName = name;
+    } else {
+      payload.currentPassword = $('pw-cur').value;
+    }
     const btn = $('pw-submit');
     if (btn) btn.disabled = true;
-    const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
+    const r = await api('/ui/api/password', { method: 'POST', body: payload });
     if (btn) btn.disabled = false;
-    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
+    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to update password.', true); return; }
+    $('pw-name').value = '';
     $('pw-cur').value = '';
     $('pw-new').value = '';
     $('pw-confirm').value = '';
     csrf = r.data.csrf || csrf;
-    setMsg('pw-msg', 'Password updated.', false);
+    setMsg('pw-msg', isSetupMode ? 'Admin account created.' : 'Password updated.', false);
     const ok = await loadState();
     if (ok) await loadLogs();
   });
@@ -2581,6 +2694,7 @@ func (rt *runtimeState) buildUIStatePayload(csrf string, mustChangePassword bool
 	rt.mu.Lock()
 	cfg := rt.cfg
 	pwChanged := rt.passwordChanged
+	adminName := rt.adminName
 	startupExp := rt.startupCodeExpiresAt
 	sessExp := rt.sessionExpiresAt
 	kaMode := rt.kaMode
@@ -2630,6 +2744,8 @@ func (rt *runtimeState) buildUIStatePayload(csrf string, mustChangePassword bool
 		},
 		"runningAsRoot":        isRunningAsRoot(),
 		"privilegesDropped":    isRunningAsRoot() && cfg.NoRoot,
+		"effectiveUser":        getEffectiveUser(cfg),
+		"adminName":            adminName,
 		"passwordChanged":      pwChanged,
 		"mustChangePassword":   mustChangePassword,
 		"minPasswordLength":    uiMinPasswordLen,
@@ -3247,10 +3363,14 @@ func clientIP(r *http.Request) string {
 	return sanitizeLogToken(r.RemoteAddr, 64)
 }
 
-func appendAuditLog(status int, durationMs int64, method, pathname, detail, ip string) {
+func appendAuditLog(status int, durationMs int64, method, pathname, detail, ip, meta string) {
 	_ = ensureDirs()
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	line := fmt.Sprintf("%s %d %dms %s %s %s %s\n",
+	suffix := ""
+	if meta != "" {
+		suffix = " " + meta
+	}
+	line := fmt.Sprintf("%s %d %dms %s %s %s %s%s\n",
 		ts,
 		status,
 		durationMs,
@@ -3258,6 +3378,7 @@ func appendAuditLog(status int, durationMs int64, method, pathname, detail, ip s
 		sanitizeLogToken(pathname, 120),
 		sanitizeLogToken(detail, 80),
 		sanitizeLogToken(ip, 64),
+		suffix,
 	)
 	fh, err := os.OpenFile(auditLogFilePath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
@@ -3354,6 +3475,7 @@ func parseArgs(argv []string) (string, flags, error) {
 			i++
 			abs, _ := filepath.Abs(argv[i])
 			f.Home = abs
+			f.ExplicitHome = true
 		case "--key":
 			if i+1 >= len(argv) {
 				return "", f, errors.New("missing value for --key")
@@ -3392,6 +3514,9 @@ func parseArgs(argv []string) (string, flags, error) {
 		f.NoRoot = false
 	} else {
 		f.NoRoot = true
+	}
+	if !f.ExplicitHome && (cmd == "start" || cmd == "restart" || cmd == "serve") {
+		f.Home = resolveDefaultHostRoot(f.NoRoot)
 	}
 	return cmd, f, nil
 }
@@ -3443,7 +3568,17 @@ func runServe(f flags) error {
 			if cmdSummary != "" {
 				logDetail = detail + " " + cmdSummary
 			}
-			appendAuditLog(w.status, durMs, r.Method, pathname, logDetail, ip)
+			rt.mu.Lock()
+			cfgSnap := rt.cfg
+			rt.mu.Unlock()
+			modeLabel := currentModeLabel(cfgSnap)
+			effUser := getEffectiveUser(cfgSnap)
+			metaStr := fmt.Sprintf("mode=%s root=%s user=%s",
+				sanitizeLogToken(whitespaceRe.ReplaceAllString(modeLabel, ""), 40),
+				sanitizeLogToken(cfgSnap.Home, 80),
+				sanitizeLogToken(effUser, 32),
+			)
+			appendAuditLog(w.status, durMs, r.Method, pathname, logDetail, ip, metaStr)
 			action := detail
 			if action == "-" {
 				action = r.Method + " " + pathname
@@ -3453,16 +3588,21 @@ func runServe(f flags) error {
 				command = pathname
 			}
 			rt.recordActivity(activityEntry{
-				Time:       nowISO,
-				Status:     w.status,
-				DurationMs: durMs,
-				Method:     r.Method,
-				Path:       pathname,
-				Action:     action,
-				Command:    command,
-				Blocked:    blockedErr != "",
-				Error:      blockedErr,
-				IP:         ip,
+				Time:          nowISO,
+				Status:        w.status,
+				DurationMs:    durMs,
+				Method:        r.Method,
+				Path:          pathname,
+				Action:        action,
+				Command:       command,
+				Blocked:       blockedErr != "",
+				Error:         blockedErr,
+				IP:            ip,
+				Mode:          modeLabel,
+				ReadOnly:      cfgSnap.ReadOnly,
+				NoRoot:        cfgSnap.NoRoot,
+				HostRoot:      cfgSnap.Home,
+				EffectiveUser: effUser,
 			})
 		}()
 
@@ -3640,30 +3780,53 @@ func runServe(f flags) error {
 					sendJSON(w, 400, map[string]any{"error": bErr.Error()})
 					return
 				}
-				currPw, _ := body["currentPassword"].(string)
+				rawCurr, hasCurr := body["currentPassword"]
+				currPw, currIsStr := rawCurr.(string)
 				nextPw, _ := body["newPassword"].(string)
+				rawAdminName, hasAdminName := body["adminName"]
+				adminNameIn, adminNameIsStr := rawAdminName.(string)
 				rt.mu.Lock()
-				if !rt.verifyUIPasswordLocked(currPw) {
-					lockSec := rt.recordGlobalAuthFailureLocked()
-					rt.mu.Unlock()
-					if lockSec > 0 {
-						w.Header().Set("Retry-After", strconv.Itoa(lockSec))
-						sendJSON(w, 429, map[string]any{"error": fmt.Sprintf("Too many failed attempts. Locked for %d seconds.", lockSec)})
+				canSkipCurrent := sess.MustChangePassword && !rt.passwordChanged && (!hasCurr || rawCurr == nil)
+				if !canSkipCurrent {
+					if !currIsStr || !rt.verifyUIPasswordLocked(currPw) {
+						lockSec := rt.recordGlobalAuthFailureLocked()
+						rt.mu.Unlock()
+						if lockSec > 0 {
+							w.Header().Set("Retry-After", strconv.Itoa(lockSec))
+							sendJSON(w, 429, map[string]any{"error": fmt.Sprintf("Too many failed attempts. Locked for %d seconds.", lockSec)})
+							return
+						}
+						sendJSON(w, 401, map[string]any{"error": "Current password is incorrect."})
 						return
 					}
-					sendJSON(w, 401, map[string]any{"error": "Current password is incorrect."})
-					return
 				}
 				if len(nextPw) < uiMinPasswordLen || len(nextPw) > 128 {
 					rt.mu.Unlock()
 					sendJSON(w, 400, map[string]any{"error": fmt.Sprintf("New password must be %d-128 characters.", uiMinPasswordLen)})
 					return
 				}
+				nextAdminName := rt.adminName
+				if nextAdminName == "" {
+					nextAdminName = "admin"
+				}
+				if hasAdminName && adminNameIsStr {
+					cleaned := strings.TrimSpace(ctrlCharRe.ReplaceAllString(adminNameIn, ""))
+					if len([]rune(cleaned)) > 48 {
+						cleaned = string([]rune(cleaned)[:48])
+					}
+					if cleaned == "" {
+						rt.mu.Unlock()
+						sendJSON(w, 400, map[string]any{"error": "Display name cannot be empty."})
+						return
+					}
+					nextAdminName = cleaned
+				}
 				rt.resetGlobalAuthFailuresLocked()
 				newSalt := randomHex(16)
 				rt.uiSalt = newSalt
 				rt.uiPassHash = hashUIPassword(newSalt, nextPw)
 				rt.passwordChanged = true
+				rt.adminName = nextAdminName
 				rt.startupCodeExpiresAt = time.Time{}
 				newCSRF := randomHex(24)
 				rt.uiSessions = map[string]uiSession{
@@ -3674,7 +3837,7 @@ func runServe(f flags) error {
 					st.UIPasswordChanged = true
 					_ = writeState(*st)
 				}
-				sendJSON(w, 200, map[string]any{"ok": true, "csrf": newCSRF, "mustChangePassword": false})
+				sendJSON(w, 200, map[string]any{"ok": true, "csrf": newCSRF, "mustChangePassword": false, "adminName": nextAdminName})
 			case pathname == "/ui/api/keepalive" && r.Method == http.MethodPost:
 				body, bErr := readJSONBody(r)
 				if bErr != nil {
@@ -3881,7 +4044,7 @@ func runServe(f flags) error {
 	rt.onShutdown = func(reason string) {
 		rt.stopKeepaliveWorker()
 		if reason != "" {
-			appendAuditLog(410, 0, "SYS", "/", reason, "127.0.0.1")
+			appendAuditLog(410, 0, "SYS", "/", reason, "127.0.0.1", "")
 		}
 		if st := readState(); st != nil && st.ServerPID == os.Getpid() && st.TunnelPID > 0 {
 			killPID(st.TunnelPID)

@@ -710,3 +710,121 @@ test('fik.mjs and fik.py retry cloudflared with --protocol http2 on default fail
     }
   }
 });
+
+async function runPolicyAuditAndAdminSetupSuite(label: 'node' | 'py', cmd: string, args: string[], port: number) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), `fik-setup-${label}-`));
+  const home = path.join(base, 'home');
+  const root = path.join(base, 'workspace');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+
+  const key = `fik_${'f'.repeat(36)}`;
+  const initialPw = '908172';
+  const env = { ...process.env, HOME: home, FIK_API_KEY: key, FIK_UI_PASSWORD: initialPw };
+  const child = spawn(cmd, [...args, 'serve', '--port', String(port), '--home', root, '--allow-write'], {
+    env,
+    stdio: 'ignore',
+    detached: false,
+  });
+
+  try {
+    await waitHealth(port);
+    const req = async (method: string, p: string, body?: unknown, headers: Record<string, string> = {}) => {
+      const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const text = await res.text();
+      let json: Record<string, unknown> | null = null;
+      try { json = JSON.parse(text) as Record<string, unknown>; } catch { json = null; }
+      return { status: res.status, text, json, headers: res.headers };
+    };
+
+    const apiHdrs = { Authorization: `Bearer ${key}` };
+
+    // 1) Escape error names configured host root and --home hint
+    const escapeRes = await req('GET', '/api/v1/fs/list?path=%2Ftmp', undefined, apiHdrs);
+    assert.equal(escapeRes.status, 400, `${label} fs/list /tmp must be blocked`);
+    assert.ok(escapeRes.text.includes(fs.realpathSync(root)), `${label} escape error must name configured host root`);
+    assert.match(escapeRes.text, /--home/, `${label} escape error must mention --home`);
+
+    // 2) no-root allows harmless read-only sysinfo and systemctl --version
+    for (const okCmd of [
+      'cat /proc/meminfo | head -5',
+      'head -5 /etc/os-release',
+      'ls /run/systemd/system 2>&1; which systemctl; systemctl --version 2>&1 | head -1',
+    ]) {
+      const res = await req('POST', '/api/v1/shell/exec', { command: okCmd }, apiHdrs);
+      assert.equal(res.status, 200, `${label} allowed sysinfo command blocked: ${okCmd} -> ${res.text}`);
+    }
+
+    // 3) no-root and no-sudo still block sensitive paths/writes/commands and name the matched token
+    const blockedCases: Array<[string, RegExp]> = [
+      ['cat /etc/passwd', /matched path:\s*\/etc/i],
+      ['cat /proc/net/tcp', /matched path:\s*\/proc/i],
+      ['echo x > /etc/os-release', /no-root policy/i],
+      ['echo x>/etc/os-release', /no-root policy/i],
+      ['rm /etc/os-release', /no-root policy/i],
+      ['chown nobody file', /matched command:\s*chown/i],
+      ['sudo id', /matched command:\s*sudo/i],
+      ['ls -la /root', /matched path:\s*\/root outside host root/i],
+    ];
+    for (const [badCmd, pattern] of blockedCases) {
+      const res = await req('POST', '/api/v1/shell/exec', { command: badCmd }, apiHdrs);
+      assert.equal(res.status, 400, `${label} expected 400 for ${badCmd}, got ${res.status}`);
+      assert.match(res.text, pattern, `${label} unexpected block reason for "${badCmd}": ${res.text}`);
+    }
+
+    // 4) First-login create-admin-account flow: omit currentPassword, set adminName
+    const login = await req('POST', '/ui/api/login', { password: initialPw });
+    assert.equal(login.status, 200);
+    assert.equal(login.json?.mustChangePassword, true);
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    let csrf = String(login.json?.csrf || '');
+
+    const setup = await req('POST', '/ui/api/password', { adminName: 'Andi', newPassword: '654321' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    assert.equal(setup.status, 200, `${label} first-login setup without currentPassword failed: ${setup.text}`);
+    assert.equal(setup.json?.mustChangePassword, false);
+    assert.equal(setup.json?.adminName, 'Andi');
+    csrf = String(setup.json?.csrf || '');
+
+    const state = await req('GET', '/ui/api/state', undefined, { Cookie: cookie });
+    assert.equal(state.status, 200);
+    assert.equal(state.json?.adminName, 'Andi');
+    assert.ok(String(state.json?.effectiveUser || '').length > 0, `${label} missing effectiveUser in /ui/api/state`);
+
+    // Subsequent password change MUST still require currentPassword
+    const noCurrentAfter = await req('POST', '/ui/api/password', { newPassword: '999999' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    assert.equal(noCurrentAfter.status, 401, `${label} omitting currentPassword after setup must be rejected`);
+
+    // 5) Audit logs record mode, readOnly, noRoot, hostRoot, and effectiveUser
+    const logs = await req('GET', '/ui/api/logs?limit=50', undefined, { Cookie: cookie });
+    assert.equal(logs.status, 200);
+    const entries = (logs.json?.entries as Array<Record<string, unknown>>) || [];
+    assert.ok(entries.length >= blockedCases.length);
+    const sample = entries.find((e) => e.blocked === true);
+    assert.ok(sample, `${label} expected a blocked entry in activity log`);
+    assert.equal(sample.readOnly, false);
+    assert.equal(sample.noRoot, true);
+    assert.equal(sample.hostRoot, root);
+    assert.ok(String(sample.mode || '').length > 0);
+    assert.ok(String(sample.effectiveUser || '').length > 0);
+
+    const auditRaw = fs.readFileSync(path.join(home, '.fik', 'audit.log'), 'utf8');
+    assert.match(auditRaw, /mode=\S+\s+root=\S+\s+user=\S+/, `${label} audit.log missing mode/root/user metadata`);
+  } finally {
+    try { child.kill('SIGTERM'); } catch { /* already exited */ }
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
+test('fik.mjs explains root escapes and no-root blocks, allows read-only sysinfo, logs mode metadata, and supports create-admin setup', async () => {
+  await runPolicyAuditAndAdminSetupSuite('node', process.execPath, ['fik.mjs'], 19168);
+});
+
+test('fik.py explains root escapes and no-root blocks, allows read-only sysinfo, logs mode metadata, and supports create-admin setup', async () => {
+  await runPolicyAuditAndAdminSetupSuite('py', 'python3', ['fik.py'], 19169);
+});
+

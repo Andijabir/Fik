@@ -60,16 +60,55 @@ UI_LOCKOUT_THRESHOLD = 5
 UI_LOCKOUT_RESET_WINDOW_SEC = 15 * 60
 DEFAULT_MAX_LIFETIME_MIN = 240
 MAX_LIFETIME_LIMIT_MIN = 1440
-NO_SUDO_RE = re.compile(r"(?:^|[;&|(\n`]\s*)(?:sudo|su|doas|pkexec|visudo)(?=\s|$|[;&|)])", re.IGNORECASE)
-NO_ROOT_RE = re.compile(
-    r"(?:^|[;&|(\n`]\s*)(?:chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?=\s|$|[;&|)])|(?:\s|^)(?:/etc|/boot|/sbin|/proc|/sys|/dev/(?:sd|nvme|vd|hd))(?:/|\s|$)|rm\s+[^\n]*\s+/(?:\s|$|\*)",
+NO_SUDO_RE = re.compile(r"(?:^|[;&|(\n`]\s*)(sudo|su|doas|pkexec|visudo)(?=\s|$|[;&|)])", re.IGNORECASE)
+NO_ROOT_CMD_RE = re.compile(
+    r"(?:^|[;&|(\n`]\s*)(chown|useradd|usermod|userdel|groupadd|passwd|mount|umount|systemctl|service|iptables|ufw|apt|apt-get|yum|dnf|apk|pacman|reboot|shutdown|poweroff|mkfs(?:\.[a-z0-9]+)?|fdisk)(?=\s|$|[;&|)])",
     re.IGNORECASE,
 )
+NO_ROOT_SYS_PATH_RE = re.compile(r"(?:\s|^)(/etc|/boot|/sbin|/proc|/sys|/dev/(?:sd|nvme|vd|hd))(?:/|\s|$)", re.IGNORECASE)
+NO_ROOT_RM_ROOT_RE = re.compile(r"(rm\s+[^\n]*\s+/(?:\s|$|\*))", re.IGNORECASE)
+SAFE_SYSINFO_TARGET_RE = re.compile(r"/(?:etc/os-release|proc/(?:meminfo|cpuinfo|version|uptime|loadavg))(?=\s|$|[;&|)])", re.IGNORECASE)
+SAFE_SYSINFO_WRITE_RE = re.compile(
+    r"(?:>\s*/(?:etc/os-release|proc/(?:meminfo|cpuinfo|version|uptime|loadavg)))|(?:(?:^|[;&|(\n`]\s*)(?:tee|rm|mv|cp|chmod|chown|truncate|dd|ln|sed\s+-i)\b[^;&|\n]*/(?:etc/os-release|proc/(?:meminfo|cpuinfo|version|uptime|loadavg)))",
+    re.IGNORECASE,
+)
+SAFE_SYSTEMCTL_VERSION_RE = re.compile(r"(?:^|[;&|(\n`]\s*)systemctl\s+--version(?=\s|$|[;&|)])", re.IGNORECASE)
 SKIP_SEARCH_DIRS = {"node_modules", ".git", ".hg", ".svn"}
 
 
 def is_running_as_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def get_effective_user(config: dict[str, Any]) -> str:
+    if is_running_as_root():
+        return "nobody" if config.get("noRoot") else "root"
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        return str(os.getuid()) if hasattr(os, "getuid") else "unknown"
+
+
+def is_world_accessible_dir(dir_path: str) -> bool:
+    try:
+        st = os.stat(dir_path)
+        return stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o005) == 0o005
+    except OSError:
+        return False
+
+
+def resolve_default_host_root(no_root: bool) -> str:
+    homedir = str(Path.home())
+    if is_running_as_root() and no_root and os.path.abspath(homedir) == "/root":
+        cwd = os.path.abspath(os.getcwd())
+        if cwd != "/" and cwd != "/root" and not cwd.startswith("/root/") and is_world_accessible_dir(cwd):
+            return cwd
+        if is_world_accessible_dir("/content"):
+            return "/content"
+        if is_world_accessible_dir("/tmp"):
+            return "/tmp"
+    return homedir
 
 
 def resolve_unprivileged_ids() -> dict[str, Any]:
@@ -173,7 +212,7 @@ def confine(root_dir, rel="."):
     root_str = str(real_root)
     cand_str = str(candidate)
     if cand_str != root_str and not cand_str.startswith(root_str + os.sep):
-        raise ValueError("Path escapes the configured host root directory.")
+        raise ValueError(f"Path escapes the configured host root directory ({root_str}). Pass --home <dir> to change it.")
     probe = candidate
     while not os.path.lexists(str(probe)):
         parent = probe.parent
@@ -182,13 +221,13 @@ def confine(root_dir, rel="."):
         probe = parent
     if os.path.lexists(str(probe)):
         if probe.is_symlink() and not os.path.exists(str(probe)):
-            raise ValueError("Symlink target cannot be verified inside the configured host root directory.")
+            raise ValueError(f"Symlink target cannot be verified inside the configured host root directory ({root_str}). Pass --home <dir> to change it.")
         try:
             real_probe = os.path.realpath(str(probe))
         except OSError as exc:
-            raise ValueError("Symlink target cannot be verified inside the configured host root directory.") from exc
+            raise ValueError(f"Symlink target cannot be verified inside the configured host root directory ({root_str}). Pass --home <dir> to change it.") from exc
         if real_probe != root_str and not real_probe.startswith(root_str + os.sep):
-            raise ValueError("Symlink escapes the configured host root directory.")
+            raise ValueError(f"Symlink escapes the configured host root directory ({root_str}). Pass --home <dir> to change it.")
     return real_root, candidate
 
 def run():
@@ -345,6 +384,9 @@ def run():
 
 try:
     sys.stdout.write(json.dumps({"ok": True, "result": run()}))
+except PermissionError as exc:
+    msg = str(exc)
+    sys.stdout.write(json.dumps({"ok": False, "error": f"{msg} (host root: {req['home']}, effective user: nobody; pass --home <dir> to change it or disable no-root)"}))
 except Exception as exc:
     sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
 """
@@ -597,14 +639,26 @@ def current_mode_label(config: dict[str, Any]) -> str:
 
 
 def check_shell_policy(config: dict[str, Any], command: str) -> str:
-    if config.get("noSudo") and NO_SUDO_RE.search(command):
-        return "Command blocked by no-sudo policy."
+    if config.get("noSudo"):
+        sudo_match = NO_SUDO_RE.search(command)
+        if sudo_match:
+            return f"Command blocked by no-sudo policy (matched command: {sudo_match.group(1)})."
     if config.get("noRoot"):
-        if NO_ROOT_RE.search(command):
-            return "Command blocked by no-root policy."
+        sanitized = SAFE_SYSTEMCTL_VERSION_RE.sub(lambda m: re.sub(r"systemctl\s+--version", "true", m.group(0), flags=re.IGNORECASE), command)
+        if SAFE_SYSINFO_WRITE_RE.search(command):
+            return "Command blocked by no-root policy (matched write to protected system path)."
+        sanitized = SAFE_SYSINFO_TARGET_RE.sub("__SAFE_SYSINFO__", sanitized)
+        cmd_match = NO_ROOT_CMD_RE.search(sanitized)
+        if cmd_match:
+            return f"Command blocked by no-root policy (matched command: {cmd_match.group(1)})."
+        path_match = NO_ROOT_SYS_PATH_RE.search(sanitized)
+        if path_match:
+            return f"Command blocked by no-root policy (matched path: {path_match.group(1)})."
+        if NO_ROOT_RM_ROOT_RE.search(sanitized):
+            return "Command blocked by no-root policy (matched pattern: rm /)."
         home_norm = os.path.abspath(str(config.get("home") or Path.home()))
-        if home_norm != "/root" and not home_norm.startswith("/root/") and re.search(r"(?:^|\s)/root(?:/|\s|$)", command):
-            return "Command blocked by no-root policy."
+        if home_norm != "/root" and not home_norm.startswith("/root/") and re.search(r"(?:^|\s)/root(?:/|\s|$)", sanitized):
+            return f"Command blocked by no-root policy (matched path: /root outside host root {home_norm})."
     return ""
 
 
@@ -628,7 +682,7 @@ def resolve_confined_path(root_dir: str, rel_path: str = ".") -> tuple[Path, Pat
     root_str = str(real_root)
     cand_str = str(candidate)
     if cand_str != root_str and not cand_str.startswith(root_str + os.sep):
-        raise ValueError("Path escapes the configured host root directory.")
+        raise ValueError(f"Path escapes the configured host root directory ({root_str}). Pass --home <dir> to change it.")
 
     probe = candidate
     while not os.path.lexists(str(probe)):
@@ -638,13 +692,13 @@ def resolve_confined_path(root_dir: str, rel_path: str = ".") -> tuple[Path, Pat
         probe = parent
     if os.path.lexists(str(probe)):
         if probe.is_symlink() and not os.path.exists(str(probe)):
-            raise ValueError("Symlink target cannot be verified inside the configured host root directory.")
+            raise ValueError(f"Symlink target cannot be verified inside the configured host root directory ({root_str}). Pass --home <dir> to change it.")
         try:
             real_probe = os.path.realpath(str(probe))
         except OSError as exc:
-            raise ValueError("Symlink target cannot be verified inside the configured host root directory.") from exc
+            raise ValueError(f"Symlink target cannot be verified inside the configured host root directory ({root_str}). Pass --home <dir> to change it.") from exc
         if real_probe != root_str and not real_probe.startswith(root_str + os.sep):
-            raise ValueError("Symlink escapes the configured host root directory.")
+            raise ValueError(f"Symlink escapes the configured host root directory ({root_str}). Pass --home <dir> to change it.")
 
     return real_root, candidate
 
@@ -1532,7 +1586,7 @@ def render_web_ui_html() -> str:
     </div>
 
     <div id="pw-warn" class="notice hidden" role="status">
-      <strong>Password change required.</strong> Enter your 6-digit startup code in step 1, then create and confirm a password of at least 6 characters to unlock controls and logs.
+      <strong>Startup code accepted.</strong> Create your admin account to unlock permissions, keepalive controls, and request logs.
     </div>
 
     <div class="grid">
@@ -1605,14 +1659,21 @@ def render_web_ui_html() -> str:
           <h2 id="pw-heading">Change password</h2>
           <p id="pw-sub" class="sub">Stored as a salted SHA-256 hash in memory only.</p>
           <form id="pw-form" style="margin-top:14px">
-            <div class="field">
+            <div id="pw-name-field" class="field hidden">
+              <div class="field-label">
+                <label for="pw-name">1. Name</label>
+                <span class="field-hint">Display only (not needed on login)</span>
+              </div>
+              <input id="pw-name" type="text" maxlength="48" autocomplete="name" placeholder="e.g. Andi" />
+            </div>
+            <div id="pw-cur-field" class="field">
               <div class="field-label">
                 <label id="pw-cur-label" for="pw-cur">Current password</label>
                 <span id="pw-cur-hint" class="field-hint">Verify identity</span>
               </div>
-              <input id="pw-cur" type="password" autocomplete="current-password" placeholder="Enter current password" required />
+              <input id="pw-cur" type="password" autocomplete="current-password" placeholder="Enter current password" />
             </div>
-            <div class="pw-divider" aria-hidden="true"></div>
+            <div id="pw-divider" class="pw-divider" aria-hidden="true"></div>
             <div class="field">
               <div class="field-label">
                 <label id="pw-new-label" for="pw-new">New password</label>
@@ -1694,6 +1755,7 @@ def render_web_ui_html() -> str:
   let statusFilter = 'all';
   let expandedKey = '';
   let confirmState = 'none';
+  let isSetupMode = false;
   let stopped = false;
   let timer = null;
   const PERM_KEYS = ['readOnly', 'noShell', 'noSudo', 'noRoot'];
@@ -1835,8 +1897,12 @@ def render_web_ui_html() -> str:
     if (grid) grid.classList.remove('hidden');
     $('refresh-all').disabled = false;
     $('title').textContent = 'fik v' + state.version + ' · ' + state.mode;
-    const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
-    if (state.privilegesDropped) metaParts.push('OS user: nobody');
+    const metaParts = [];
+    if (state.adminName) metaParts.push('Admin: ' + state.adminName);
+    metaParts.push('Root: ' + state.home);
+    metaParts.push('MCP: ' + (state.mcpUrl || '/mcp'));
+    if (state.effectiveUser) metaParts.push('OS user: ' + state.effectiveUser);
+    else if (state.privilegesDropped) metaParts.push('OS user: nobody');
     if (state.expiresAt) metaParts.push('Expires: ' + formatUtcTime(state.expiresAt) + ' UTC');
     const metaEl = $('meta');
     metaEl.textContent = '';
@@ -1853,21 +1919,26 @@ def render_web_ui_html() -> str:
       sp.textContent = part;
       metaEl.appendChild(sp);
     });
+    isSetupMode = mustChange;
     $('pw-warn').classList.toggle('hidden', !mustChange);
     $('perm-card').classList.toggle('hidden', mustChange);
     $('ka-section').classList.toggle('hidden', mustChange);
     $('logs-card').classList.toggle('hidden', mustChange);
     $('stop-wrap').classList.toggle('hidden', mustChange);
-    $('pw-heading').textContent = mustChange ? 'Set your password' : 'Change password';
+    $('pw-name-field').classList.toggle('hidden', !mustChange);
+    $('pw-name').required = mustChange;
+    $('pw-cur-field').classList.toggle('hidden', mustChange);
+    $('pw-cur').required = !mustChange;
+    $('pw-divider').classList.toggle('hidden', mustChange);
+    $('pw-heading').textContent = mustChange ? 'Create admin account' : 'Change password';
     $('pw-sub').textContent = mustChange
-      ? 'Verify the 6-digit startup code once, then choose and confirm your new password.'
+      ? 'Name is for display only — sign in later using your password.'
       : 'Stored as a salted SHA-256 hash in memory only.';
-    $('pw-cur-label').textContent = mustChange ? '1. 6-digit startup code' : 'Current password';
-    $('pw-cur-hint').textContent = mustChange ? 'From terminal banner' : 'Verify identity';
-    $('pw-cur').placeholder = mustChange ? 'e.g. 482910' : 'Enter current password';
-    $('pw-new-label').textContent = mustChange ? '2. New password' : 'New password';
-    $('pw-confirm-label').textContent = mustChange ? '3. Confirm new password' : 'Confirm new password';
-    $('pw-submit').textContent = mustChange ? 'Set password & unlock' : 'Update password';
+    $('pw-new-label').textContent = mustChange ? '2. Password' : 'New password';
+    $('pw-confirm-label').textContent = mustChange ? '3. Confirm password' : 'Confirm new password';
+    $('pw-new').placeholder = mustChange ? 'Choose a password' : 'Choose a new password';
+    $('pw-confirm').placeholder = mustChange ? 'Re-enter password' : 'Re-enter new password';
+    $('pw-submit').textContent = mustChange ? 'Create account & unlock' : 'Update password';
     for (const k of PERM_KEYS) {
       $('perm-' + k).checked = !!(state.permissions && state.permissions[k]);
     }
@@ -2042,6 +2113,9 @@ def render_web_ui_html() -> str:
         addDetailItem(grid, 'HTTP Status', e.blocked ? code + ' (Blocked)' : code, false, isBad);
         addDetailItem(grid, 'Duration', e.durationMs !== undefined ? e.durationMs + 'ms' : '-', false, false);
         addDetailItem(grid, 'Client IP', e.ip || '-', false, false);
+        addDetailItem(grid, 'Mode', e.mode || '-', false, false);
+        addDetailItem(grid, 'Host Root', e.hostRoot || '-', false, false);
+        addDetailItem(grid, 'Effective User', e.effectiveUser || '-', false, false);
         addDetailItem(grid, 'Command / Path', e.command || '-', true, false);
         if (e.error) {
           addDetailItem(grid, 'Error / Block Reason', e.error, true, true);
@@ -2138,7 +2212,7 @@ def render_web_ui_html() -> str:
   $('export-csv').addEventListener('click', () => {
     const rows = getFilteredLogs();
     if (!rows.length) return;
-    const header = ['timestamp_utc', 'action', 'command_or_path', 'status', 'blocked', 'duration_ms', 'client_ip', 'error'];
+    const header = ['timestamp_utc', 'action', 'command_or_path', 'status', 'blocked', 'duration_ms', 'client_ip', 'mode', 'read_only', 'no_root', 'host_root', 'effective_user', 'error'];
     const lines = [header.join(',')];
     for (const e of rows) {
       lines.push([
@@ -2149,6 +2223,11 @@ def render_web_ui_html() -> str:
         e.blocked ? 'true' : 'false',
         e.durationMs !== undefined ? e.durationMs : '',
         e.ip || '',
+        e.mode || '',
+        e.readOnly === undefined ? '' : (e.readOnly ? 'true' : 'false'),
+        e.noRoot === undefined ? '' : (e.noRoot ? 'true' : 'false'),
+        e.hostRoot || '',
+        e.effectiveUser || '',
         e.error || '',
       ].map(csvCell).join(','));
     }
@@ -2213,21 +2292,29 @@ def render_web_ui_html() -> str:
 
   $('pw-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
     const conf = $('pw-confirm').value;
     if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
     if (nw !== conf) { setMsg('pw-msg', 'New passwords do not match.', true); return; }
+    const payload = { newPassword: nw };
+    if (isSetupMode) {
+      const name = $('pw-name').value.trim();
+      if (!name) { setMsg('pw-msg', 'Please enter a display name.', true); return; }
+      payload.adminName = name;
+    } else {
+      payload.currentPassword = $('pw-cur').value;
+    }
     const btn = $('pw-submit');
     if (btn) btn.disabled = true;
-    const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
+    const r = await api('/ui/api/password', { method: 'POST', body: payload });
     if (btn) btn.disabled = false;
-    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
+    if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to update password.', true); return; }
+    $('pw-name').value = '';
     $('pw-cur').value = '';
     $('pw-new').value = '';
     $('pw-confirm').value = '';
     csrf = r.data.csrf || csrf;
-    setMsg('pw-msg', 'Password updated.', false);
+    setMsg('pw-msg', isSetupMode ? 'Admin account created.' : 'Password updated.', false);
     const ok = await loadState();
     if (ok) await loadLogs();
   });
@@ -2359,6 +2446,8 @@ def build_ui_state_payload(config: dict[str, Any], runtime: dict[str, Any], csrf
             },
             "runningAsRoot": is_root,
             "privilegesDropped": is_root and bool(config.get("noRoot")),
+            "effectiveUser": get_effective_user(config),
+            "adminName": str(runtime.get("adminName") or ""),
             "passwordChanged": pw_changed,
             "mustChangePassword": bool(must_change_password),
             "minPasswordLength": UI_MIN_PASSWORD_LEN,
@@ -2396,6 +2485,7 @@ def new_runtime(ui_password: str = "", startup_code_ttl_sec: int | None = None, 
         "uiSalt": salt,
         "uiPassHash": hash_ui_password(salt, ui_password) if ui_password else "",
         "passwordChanged": False,
+        "adminName": "",
         "startupCodeExpiresAt": now + ttl,
         "sessionStartedAt": now,
         "sessionExpiresAt": now + life,
@@ -2566,17 +2656,29 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                                 self.send_json(429, {"error": f"Too many failed attempts. Locked for {retry_after} seconds."}, {"Retry-After": str(retry_after)})
                                 return
                             body = self.read_json()
-                            if not verify_ui_password(rt, body.get("currentPassword")):
-                                lock_wait = record_global_auth_failure(rt)
-                                if lock_wait > 0:
-                                    self.send_json(429, {"error": f"Too many failed attempts. Locked for {lock_wait} seconds."}, {"Retry-After": str(lock_wait)})
+                            with rt["lock"]:
+                                pw_changed_now = bool(rt["passwordChanged"])
+                                cur_admin_name = str(rt.get("adminName") or "")
+                            can_skip_current = bool(sess.get("mustChangePassword")) and (not pw_changed_now) and ("currentPassword" not in body or body.get("currentPassword") is None)
+                            if not can_skip_current:
+                                if not verify_ui_password(rt, body.get("currentPassword")):
+                                    lock_wait = record_global_auth_failure(rt)
+                                    if lock_wait > 0:
+                                        self.send_json(429, {"error": f"Too many failed attempts. Locked for {lock_wait} seconds."}, {"Retry-After": str(lock_wait)})
+                                        return
+                                    self.send_json(401, {"error": "Current password is incorrect."})
                                     return
-                                self.send_json(401, {"error": "Current password is incorrect."})
-                                return
                             next_pw = body.get("newPassword") if isinstance(body.get("newPassword"), str) else ""
                             if len(next_pw) < UI_MIN_PASSWORD_LEN or len(next_pw) > 128:
                                 self.send_json(400, {"error": f"New password must be {UI_MIN_PASSWORD_LEN}-128 characters."})
                                 return
+                            next_admin_name = cur_admin_name or "admin"
+                            if isinstance(body.get("adminName"), str):
+                                cleaned_name = re.sub(r"[\x00-\x1f\x7f]", "", body["adminName"]).strip()[:48]
+                                if not cleaned_name:
+                                    self.send_json(400, {"error": "Display name cannot be empty."})
+                                    return
+                                next_admin_name = cleaned_name
                             reset_global_auth_failures(rt)
                             new_csrf = secrets.token_hex(24)
                             with rt["lock"]:
@@ -2584,6 +2686,7 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                                 rt["uiSalt"] = salt
                                 rt["uiPassHash"] = hash_ui_password(salt, next_pw)
                                 rt["passwordChanged"] = True
+                                rt["adminName"] = next_admin_name
                                 rt["startupCodeExpiresAt"] = 0.0
                                 rt["uiSessions"].clear()
                                 rt["uiSessions"][sess_token] = {"csrf": new_csrf, "mustChangePassword": False, "expiresAt": time.time() + UI_SESSION_TTL_SEC}
@@ -2591,7 +2694,7 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                             if st:
                                 st["uiPasswordChanged"] = True
                                 write_state(st)
-                            self.send_json(200, {"ok": True, "csrf": new_csrf, "mustChangePassword": False})
+                            self.send_json(200, {"ok": True, "csrf": new_csrf, "mustChangePassword": False, "adminName": next_admin_name})
                             return
 
                         if sess.get("mustChangePassword"):
@@ -2740,7 +2843,11 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                 if not skip_log:
                     elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
                     log_detail = f"{detail} {cmd_summary}" if cmd_summary else detail
-                    append_audit_log(self._audit_status, elapsed_ms, method, pathname, log_detail, ip)
+                    mode_label = current_mode_label(config)
+                    eff_user = get_effective_user(config)
+                    mode_tok = re.sub(r"\s+", "", mode_label)
+                    meta_str = f"mode={sanitize_log_token(mode_tok, 40)} root={sanitize_log_token(config['home'], 80)} user={sanitize_log_token(eff_user, 32)}"
+                    append_audit_log(self._audit_status, elapsed_ms, method, pathname, log_detail, ip, meta_str)
                     now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
                     record_activity(rt, {
                         "time": now_iso,
@@ -2753,6 +2860,11 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                         "blocked": bool(blocked_err),
                         "error": blocked_err,
                         "ip": ip,
+                        "mode": mode_label,
+                        "readOnly": bool(config.get("readOnly")),
+                        "noRoot": bool(config.get("noRoot")),
+                        "hostRoot": config["home"],
+                        "effectiveUser": eff_user,
                     })
 
         def do_GET(self) -> None:
@@ -3185,6 +3297,7 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
         "bgChild": False,
         "showKey": False,
         "port": 0,
+        "explicitHome": False,
         "home": str(Path.home()),
         "key": "",
         "logTarget": "audit",
@@ -3250,6 +3363,7 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
         elif tok == "--home" and i + 1 < len(args):
             i += 1
             flags["home"] = os.path.abspath(args[i])
+            flags["explicitHome"] = True
         elif tok == "--key" and i + 1 < len(args):
             i += 1
             flags["key"] = args[i]
@@ -3260,6 +3374,8 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any]]:
         else:
             raise ValueError(f'Unknown argument: {tok}. Run "fik help" for usage.')
         i += 1
+    if not flags["explicitHome"] and command in ("start", "restart", "serve"):
+        flags["home"] = resolve_default_host_root(bool(flags["noRoot"]))
     return command, flags
 
 
@@ -3601,11 +3717,12 @@ def sanitize_log_token(val: Any, max_len: int = 80) -> str:
     return cleaned or "-"
 
 
-def append_audit_log(status: int, duration_ms: int, method: str, pathname: str, detail: str, ip: str) -> None:
+def append_audit_log(status: int, duration_ms: int, method: str, pathname: str, detail: str, ip: str, meta: str = "") -> None:
     try:
         ensure_dirs()
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        line = f"{ts} {status} {duration_ms}ms {sanitize_log_token(method, 12)} {sanitize_log_token(pathname, 120)} {sanitize_log_token(detail, 80)} {sanitize_log_token(ip, 64)}\n"
+        suffix = f" {meta}" if meta else ""
+        line = f"{ts} {status} {duration_ms}ms {sanitize_log_token(method, 12)} {sanitize_log_token(pathname, 120)} {sanitize_log_token(detail, 80)} {sanitize_log_token(ip, 64)}{suffix}\n"
         fd = os.open(str(AUDIT_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.write(fd, line.encode("utf-8"))
