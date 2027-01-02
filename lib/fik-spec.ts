@@ -19,7 +19,7 @@ export interface FikToolSpec {
   exampleArgs: Record<string, unknown>;
 }
 
-export const FIK_VERSION = '1.4.0';
+export const FIK_VERSION = '1.5.0';
 export const FIK_REPO_URL = 'https://github.com/Andijabir/Fik';
 export const FIK_RAW_BASE = 'https://raw.githubusercontent.com/Andijabir/Fik/main';
 
@@ -184,6 +184,10 @@ export const FIK_TOOLS: FikToolSpec[] = [
 export interface FikFlags {
   readOnly: boolean;
   noShell: boolean;
+  allowWrite?: boolean;
+  allowSudo?: boolean;
+  allowRoot?: boolean;
+  maxLifetime?: string;
   keepalive?: boolean;
   background?: boolean;
   port: string;
@@ -203,9 +207,19 @@ export interface AgentConfigBundle {
 export function buildStartCommand(flags: FikFlags): string {
   const parts = ['start fik'];
   if (flags.readOnly) parts.push('--read-only');
+  else if (flags.allowWrite) parts.push('--allow-write');
   if (flags.noShell && !flags.readOnly) parts.push('--no-shell');
+  if (flags.allowSudo) parts.push('--allow-sudo');
+  if (flags.allowRoot) parts.push('--allow-root');
   if (flags.background) parts.push('--background');
   else if (flags.keepalive) parts.push('--keepalive');
+  const trimmedLifetime = (flags.maxLifetime || '').trim();
+  if (trimmedLifetime && /^\d{1,4}$/.test(trimmedLifetime)) {
+    const mins = Number(trimmedLifetime);
+    if (mins >= 1 && mins <= 1440 && mins !== 240) {
+      parts.push(`--max-lifetime ${mins}`);
+    }
+  }
   const trimmedPort = flags.port.trim();
   if (trimmedPort && /^\d{2,5}$/.test(trimmedPort)) {
     parts.push(`--port ${trimmedPort}`);
@@ -380,13 +394,21 @@ export function validateTryCloudflareUrl(rawUrl: string): { ok: true; url: URL }
 }
 
 export function formatTerminalOutput(bundle: AgentConfigBundle, preset: AgentPreset = 'generic'): string {
-  const modeLabel = bundle.flags.readOnly
+  const baseMode = bundle.flags.readOnly
     ? 'read-only'
     : bundle.flags.noShell
       ? 'no-shell'
       : 'full';
+  const tags: string[] = [];
+  if (!bundle.flags.allowSudo) tags.push('no-sudo');
+  if (!bundle.flags.allowRoot) tags.push('no-root');
+  const modeLabel = tags.length ? `${baseMode} (${tags.join(', ')})` : baseMode;
   const localPort = bundle.flags.port.trim() || '4318';
   const homeDir = bundle.flags.home.trim() || '/home/exampleuser';
+  const rawLife = Number((bundle.flags.maxLifetime || '').trim());
+  const lifetimeMin = Number.isFinite(rawLife) && rawLife >= 1 && rawLife <= 1440 ? Math.floor(rawLife) : 240;
+  const baseMs = Number.isFinite(Date.parse(bundle.createdAt)) ? Date.parse(bundle.createdAt) : 0;
+  const expiresIso = new Date(baseMs + lifetimeMin * 60_000).toISOString();
   const border = '--------------------------------------------------------------------';
   const extraLines: string[] = [];
   if (bundle.flags.background) {
@@ -411,11 +433,14 @@ export function formatTerminalOutput(bundle: AgentConfigBundle, preset: AgentPre
     border,
     'fik is live. Paste this into your AI agent to install the MCP:',
     border,
+    `Web UI:   ${bundle.tunnelUrl}/  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)`,
+    'Password: <6-digit startup code>  (expires in 5m; must change on first login, min 12 chars)',
     `MCP URL:  ${bundle.mcpUrl}`,
     `API URL:  ${bundle.apiUrl}`,
     `API Key:  ${bundle.apiKey}`,
     `Header:   Authorization: Bearer ${bundle.apiKey}`,
     `Mode:     ${modeLabel}  |  Root: ${homeDir}`,
+    `Expires:  ${expiresIso}  (max session lifetime)`,
     sessionLine,
     '',
     'Agent Config (JSON):',

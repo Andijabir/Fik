@@ -298,6 +298,7 @@ export function QuickstartSection({
                       onFlagsChange({
                         ...flags,
                         readOnly: e.target.checked,
+                        allowWrite: e.target.checked ? false : flags.allowWrite,
                         noShell: e.target.checked ? true : flags.noShell,
                       })
                     }
@@ -310,8 +311,61 @@ export function QuickstartSection({
                     </span>
                   </span>
                 </label>
+                <label className={`flex items-start gap-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer${flags.readOnly ? ' opacity-60' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(flags.allowWrite) && !flags.readOnly}
+                    disabled={flags.readOnly}
+                    onChange={(e) =>
+                      onFlagsChange({
+                        ...flags,
+                        allowWrite: e.target.checked,
+                        readOnly: e.target.checked ? false : flags.readOnly,
+                      })
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900 disabled:opacity-50"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-mono font-medium text-slate-900">--allow-write</span>
+                    <span className="block text-[11px] leading-snug text-slate-500">
+                      Allow writes, deletes, and shell when started as root (default is read-only).
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(flags.allowSudo)}
+                    onChange={(e) =>
+                      onFlagsChange({ ...flags, allowSudo: e.target.checked })
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-mono font-medium text-slate-900">--allow-sudo</span>
+                    <span className="block text-[11px] leading-snug text-slate-500">
+                      Override default no-sudo block to permit sudo-class shell commands.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(flags.allowRoot)}
+                    onChange={(e) =>
+                      onFlagsChange({ ...flags, allowRoot: e.target.checked })
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 accent-slate-900"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-mono font-medium text-slate-900">--allow-root</span>
+                    <span className="block text-[11px] leading-snug text-slate-500">
+                      Disable default privilege drop to nobody when running as root.
+                    </span>
+                  </span>
+                </label>
               </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="space-y-1">
                   <label htmlFor="flag-port" className="block text-xs text-slate-600">
                     Local port (optional)
@@ -326,6 +380,25 @@ export function QuickstartSection({
                       onFlagsChange({
                         ...flags,
                         port: e.target.value.replace(/[^\d]/g, '').slice(0, 5),
+                      })
+                    }
+                    className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="flag-lifetime" className="block text-xs text-slate-600">
+                    Max lifetime (min)
+                  </label>
+                  <input
+                    id="flag-lifetime"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="240"
+                    value={flags.maxLifetime ?? ''}
+                    onChange={(e) =>
+                      onFlagsChange({
+                        ...flags,
+                        maxLifetime: e.target.value.replace(/[^\d]/g, '').slice(0, 4),
                       })
                     }
                     className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
@@ -428,7 +501,7 @@ export function QuickstartSection({
           <div className="flex-1 overflow-auto p-4 sm:p-5">
             <pre
               data-testid="terminal-preview"
-              className="font-mono text-[11.5px] leading-5 text-slate-100 whitespace-pre-wrap break-all sm:break-normal sm:whitespace-pre"
+              className="font-mono text-[11.5px] leading-5 text-slate-100 whitespace-pre-wrap break-words"
             >
               <code>{activePreviewText}</code>
             </pre>

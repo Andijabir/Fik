@@ -6,6 +6,7 @@ import {
   buildMcpJson,
   buildStartCommand,
   filterTools,
+  formatTerminalOutput,
   generatePreviewBundle,
   sanitizeOrigin,
   validateTryCloudflareUrl,
@@ -39,6 +40,40 @@ test('buildStartCommand reflects flags cleanly', () => {
     buildStartCommand({ readOnly: false, noShell: false, keepalive: true, background: true, port: '', home: '' }),
     'start fik --background'
   );
+  assert.equal(
+    buildStartCommand({
+      readOnly: false,
+      allowWrite: true,
+      noShell: false,
+      allowSudo: true,
+      allowRoot: true,
+      maxLifetime: '60',
+      port: '',
+      home: '',
+    }),
+    'start fik --allow-write --allow-sudo --allow-root --max-lifetime 60'
+  );
+  assert.equal(
+    buildStartCommand({
+      readOnly: true,
+      allowWrite: true,
+      noShell: false,
+      maxLifetime: '240',
+      port: '',
+      home: '',
+    }),
+    'start fik --read-only'
+  );
+});
+
+test('formatTerminalOutput displays v1.5.0 safe defaults, Web UI hint, Password, and Expires', () => {
+  const bundle = generatePreviewBundle({ readOnly: false, noShell: false, port: '', home: '' });
+  const out = formatTerminalOutput(bundle);
+  assert.ok(out.includes('Web UI:'));
+  assert.ok(out.includes('1.1.1.1 DNS'));
+  assert.ok(out.includes('Password:'));
+  assert.ok(out.includes('Expires:'));
+  assert.ok(out.includes('no-sudo, no-root'));
 });
 
 test('generatePreviewBundle produces unique keys and valid MCP config', () => {
@@ -154,7 +189,7 @@ test('generated CLI, installer, and uninstaller match repo files and safeguards'
     ['fik.rb', rbCli],
     ['cmd/fik/main.go', goCli],
   ] as const) {
-    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background', 'FIK_API_KEY', 'keyHash', 'Local /mcp auth', 'Public /mcp auth', 'audit.log', 'fik logs', 'fik update', 'server/discover', '2026-07-28', 'MCP-Protocol-Version', '1.4.0', '/ui/api/login', 'X-FIK-CSRF', 'fik-keepalive', '--no-sudo', '--no-root', '--allow-write', '--allow-sudo', '--allow-root', '--max-lifetime', 'max-session-lifetime-expired', 'Agent API key cannot access Web UI', 'nobody']) {
+    for (const token of ['fs_search', 'fs_patch', 'log_tail', 'proc_list', 'cron_list', 'doctor', '--background', 'FIK_API_KEY', 'keyHash', 'Local /mcp auth', 'Public /mcp auth', 'audit.log', 'fik logs', 'fik update', 'server/discover', '2026-07-28', 'MCP-Protocol-Version', '1.5.0', '/ui/api/login', '/ui/api/logs/clear', '/ui/api/stop', 'X-FIK-CSRF', 'fik-keepalive', '--no-sudo', '--no-root', '--allow-write', '--allow-sudo', '--allow-root', '--max-lifetime', 'max-session-lifetime-expired', 'Agent API key cannot access Web UI', 'nobody']) {
       assert.ok(src.includes(token), `${label} missing ${token}`);
     }
     assert.ok(src.includes('noSudo') || src.includes('no_sudo') || src.includes('NoSudo'), `${label} missing noSudo policy`);

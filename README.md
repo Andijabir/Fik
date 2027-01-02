@@ -33,7 +33,7 @@ curl -4 -fSL --show-error --connect-timeout 10 --max-time 60 https://raw.githubu
 To publish static Go binaries automatically via GitHub Actions (`.github/workflows/release.yml`), push a version tag:
 
 ```bash
-git tag v1.4.0 && git push --tags
+git tag v1.5.0 && git push --tags
 ```
 
 Manual install (swap `fik.mjs` for `fik.py` or `fik.rb` as needed):
@@ -78,7 +78,7 @@ From the Web UI you can:
 - Change the Web UI password (minimum 12 characters; stored as a salted SHA-256 hash in memory, never written in plaintext to `~/.fik/state.json`)
 - Toggle agent permissions live (`readOnly`, `noShell`, `noSudo`, `noRoot`)
 - Manage keepalive mode (`off`, `ping`, `tmux`, `screen`, or `nohup`) — bounded by the session's maximum lifetime
-- Inspect incoming requests and commands with exact UTC timestamps, status, duration, IP, and blocked reasons
+- Inspect incoming requests and commands with exact UTC timestamps, status, duration, IP, and blocked reasons; filter by `All`, `Blocked`, or `OK`, expand any row for full details, export CSV (formula-escaped) or JSON, clear the activity log and `~/.fik/audit.log`, or stop the active session directly from the top bar (two-step inline confirmation)
 
 Paste the MCP URL, API key, or JSON config into your AI agent (Claude Code / Claude Desktop, Cursor, OpenBot, Windsurf, or any Streamable HTTP MCP client).
 
@@ -161,7 +161,7 @@ All endpoints require `Authorization: Bearer <api_key>` (except `/health`). MCP 
 - `cpanel_uapi` runs without a shell with strict module, function, and key validation.
 - Safe defaults: `noSudo` and `noRoot` are enabled by default; when started as root, `readOnly` is also enabled by default (explicit `--read-only`, `--no-sudo`, and `--no-root` always win over `--allow-*`).
 - Real OS privilege dropping: when running as root with `noRoot` enabled, every command (`shell_exec`, `cpanel_uapi`, `cron_list`, `proc_list`) and every file tool (`fs_*`, `log_tail`) runs in an isolated child/worker dropped to `nobody` with `FIK_API_KEY` and `FIK_UI_PASSWORD` stripped from its environment, and internal `fik` log shortcuts are blocked.
-- API-key isolation: the agent's Bearer API key / `X-Api-Key` cannot access `/ui/api/*` (returns `403`), toggle permissions, change the Web UI password, or sign in as the Web UI password.
+- API-key isolation: the agent's Bearer API key / `X-Api-Key` cannot access `/ui/api/*` (including `/ui/api/logs/clear` and `/ui/api/stop`; returns `403`), toggle permissions, change the Web UI password, or sign in as the Web UI password. Clear logs and stop session require an authenticated operator session cookie, `X-FIK-CSRF`, and completion of the forced password change.
 - Web UI login hardening: 6-digit startup code expires after 5 minutes, first login requires changing to a password of at least 12 characters before controls or logs unlock, and failed login/current-password attempts trigger a global IP-independent escalating lockout (`5 → 60s`, `10 → 300s`, `15+ → 900s`).
 - Hard session lifetime: sessions expire after `--max-lifetime` (default 240 minutes). Keepalive never extends `expiresAt`, and expired sessions stop keepalive workers, kill the tunnel, log `max-session-lifetime-expired`, and return `410`.
 - Use `--read-only` or `--no-shell` whenever full shell access is not needed.

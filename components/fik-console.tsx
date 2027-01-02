@@ -31,9 +31,13 @@ interface FikConsoleProps {
 
 const DEFAULT_FLAGS: FikFlags = {
   readOnly: false,
+  allowWrite: false,
   noShell: false,
+  allowSudo: false,
+  allowRoot: false,
   keepalive: false,
   background: false,
+  maxLifetime: '',
   port: '',
   home: '',
 };
@@ -111,14 +115,6 @@ export function FikConsole({
                 className="whitespace-nowrap shrink-0 hover:text-slate-900 hover:underline underline-offset-4 transition-colors"
               >
                 Troubleshooting
-              </a>
-              <a
-                href={FIK_REPO_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="whitespace-nowrap shrink-0 hover:text-slate-900 hover:underline underline-offset-4 transition-colors"
-              >
-                GitHub
               </a>
             </nav>
 

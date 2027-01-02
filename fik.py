@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fik v1.4.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+"""fik v1.5.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 Requires Python 3.8+ (standard library only). Designed for cPanel, Plesk, DirectAdmin, and Linux/macOS shells.
 """
 
@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 REPO_URL = "https://github.com/Andijabir/Fik"
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -1418,7 +1418,20 @@ def render_web_ui_html() -> str:
   .log-count{font-size:12px;color:#64748b;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-variant-numeric:tabular-nums}
   .logs-head p{margin:3px 0 0;font-size:12px;color:#64748b}
   .logs-tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-  .logs-tools input[type=text]{width:210px;height:32px;padding:0 10px;font-size:12px}
+  .logs-tools input[type=text]{width:200px;height:32px;padding:0 10px;font-size:12px}
+  .segmented.compact{margin-top:0;padding:2px}
+  .segmented.compact button{padding:4px 10px;font-size:12px}
+  .logs-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:9px 20px;border-bottom:1px solid #e2e8f0;background:#fcfcfd}
+  .logs-hint{font-size:12px;color:#64748b}
+  .logs-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .logs-actions button{padding:5px 10px;font-size:12px}
+  .logs-msg{font-size:12px;color:#047857}
+  .logs-msg.err{color:#991b1b}
+  .confirm-group{display:inline-flex;align-items:center;gap:6px}
+  button.danger{color:#991b1b;border-color:#fecaca;background:#fff}
+  button.danger:hover:not(:disabled){background:#fef2f2;border-color:#f87171}
+  button.danger-solid{background:#991b1b;color:#fff;border-color:#991b1b}
+  button.danger-solid:hover:not(:disabled){background:#7f1d1d;border-color:#7f1d1d}
   .auto-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#475569;padding:0 6px;cursor:pointer;user-select:none;white-space:nowrap}
   .auto-toggle input{margin:0;accent-color:#0f172a;cursor:pointer}
   .table-wrap{overflow-x:auto}
@@ -1426,9 +1439,21 @@ def render_web_ui_html() -> str:
   th{text-align:left;padding:9px 16px;background:#f8fafc;border-bottom:1px solid #e2e8f0;color:#64748b;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
   td{padding:10px 16px;border-bottom:1px solid #f1f5f9;vertical-align:top;color:#334155;line-height:1.45}
   tbody tr:last-child td{border-bottom:0}
-  tbody tr:hover td{background:#f8fafc}
+  tbody tr.log-row{cursor:pointer}
+  tbody tr.log-row:hover td{background:#f8fafc}
+  tbody tr.log-row:focus-visible{outline:2px solid #0f172a;outline-offset:-2px}
   tbody tr.blocked td{background:#fef8f8}
   tbody tr.blocked:hover td{background:#fdf2f2}
+  tbody tr.expanded td{background:#f8fafc;border-bottom-color:#e2e8f0}
+  tbody tr.blocked.expanded td{background:#fdf2f2;border-bottom-color:#fecaca}
+  tbody tr.detail-row td{background:#f8fafc;padding:12px 20px;border-bottom:1px solid #e2e8f0;cursor:default}
+  tbody tr.detail-row:hover td{background:#f8fafc}
+  .detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px 18px}
+  .detail-item{min-width:0}
+  .detail-wide{grid-column:1 / -1}
+  .detail-label{display:block;font-size:11px;font-weight:600;color:#64748b;margin-bottom:2px}
+  .detail-val{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;color:#0f172a;white-space:pre-wrap;word-break:break-word;display:block}
+  .detail-val.err{color:#991b1b}
   th.r,td.r{text-align:right}
   td.time{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-variant-numeric:tabular-nums;color:#475569;white-space:nowrap}
   td.action{font-weight:500;color:#0f172a;white-space:nowrap}
@@ -1442,10 +1467,16 @@ def render_web_ui_html() -> str:
   td.empty-cell{padding:36px 20px;text-align:center;color:#64748b}
   .empty-title{display:block;font-size:13px;font-weight:500;color:#334155;margin-bottom:3px}
   .empty-sub{display:block;font-size:12px;color:#64748b}
+  .empty-btn{margin-top:10px}
+  .stopped-panel{max-width:480px;margin:40px auto;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:28px;text-align:center}
+  .stopped-panel h2{margin:0;font-size:17px;font-weight:600;color:#0f172a}
+  .stopped-panel p{margin:8px 0 0;font-size:13px;color:#64748b;line-height:1.5}
 
+  @media (prefers-reduced-motion:reduce){*{transition:none!important}}
   @media (max-width:860px){
     .grid{grid-template-columns:1fr}
     .topbar-inner{padding:14px 16px;flex-wrap:wrap}
+    .topbar-actions{flex-wrap:wrap}
     .workspace{padding:16px}
     .logs-tools{width:100%}
     .logs-tools input[type=text]{flex:1 1 160px;width:auto}
@@ -1483,12 +1514,22 @@ def render_web_ui_html() -> str:
       </div>
       <div class="topbar-actions">
         <button id="refresh-all" type="button">Refresh</button>
+        <span id="stop-wrap" class="confirm-group hidden">
+          <button id="stop-btn" class="danger" type="button">Stop session</button>
+          <button id="stop-confirm" class="danger-solid hidden" type="button">Confirm stop</button>
+          <button id="stop-cancel" class="hidden" type="button">Cancel</button>
+        </span>
         <button id="logout-btn" type="button">Sign out</button>
       </div>
     </div>
   </header>
 
   <main class="workspace">
+    <div id="stopped-banner" class="stopped-panel hidden" role="status">
+      <h2>Session stopped</h2>
+      <p>The server, tunnel, and keepalive worker have been shut down. Run <span class="mono">start fik</span> in your terminal to open a new tunnel and startup code.</p>
+    </div>
+
     <div id="pw-warn" class="notice hidden" role="status">
       <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 12 characters to unlock permissions, keepalive controls, and request logs.
     </div>
@@ -1590,12 +1631,30 @@ def render_web_ui_html() -> str:
             <h2 id="logs-heading">Request &amp; command log</h2>
             <span id="log-count" class="log-count"></span>
           </div>
-          <p>UTC timestamp, action, command or path sent by the agent, HTTP status, duration, and client IP.</p>
+          <p>UTC timestamp, action, command or path sent by the agent, HTTP status, duration, and client IP. <span id="log-updated" class="num"></span></p>
         </div>
         <div class="logs-tools">
+          <div id="log-status-filter" class="segmented compact" role="group" aria-label="Filter by status">
+            <button type="button" data-status="all" class="active" aria-pressed="true">All</button>
+            <button type="button" data-status="blocked" aria-pressed="false">Blocked</button>
+            <button type="button" data-status="ok" aria-pressed="false">OK</button>
+          </div>
           <input id="log-filter" type="text" placeholder="Filter action, command, IP..." aria-label="Filter logs" />
           <label class="auto-toggle" for="auto-refresh"><input id="auto-refresh" type="checkbox" checked />Auto-refresh</label>
           <button id="logs-refresh" type="button">Reload</button>
+        </div>
+      </div>
+      <div class="logs-bar">
+        <span class="logs-hint">Click any row to inspect full details.</span>
+        <div class="logs-actions">
+          <span id="logs-msg" class="logs-msg" role="status"></span>
+          <button id="export-csv" type="button">Export CSV</button>
+          <button id="export-json" type="button">Export JSON</button>
+          <span id="clear-wrap" class="confirm-group">
+            <button id="clear-btn" class="danger" type="button">Clear logs</button>
+            <button id="clear-confirm" class="danger-solid hidden" type="button">Confirm clear</button>
+            <button id="clear-cancel" class="hidden" type="button">Cancel</button>
+          </span>
         </div>
       </div>
       <div class="table-wrap">
@@ -1623,6 +1682,10 @@ def render_web_ui_html() -> str:
 (function(){
   let csrf = '';
   let allLogs = [];
+  let statusFilter = 'all';
+  let expandedKey = '';
+  let confirmState = 'none';
+  let stopped = false;
   let timer = null;
   const PERM_KEYS = ['readOnly', 'noShell', 'noSudo', 'noRoot'];
   const $ = (id) => document.getElementById(id);
@@ -1635,8 +1698,25 @@ def render_web_ui_html() -> str:
       el.className = 'panel-foot' + (text ? (isErr ? ' err' : '') : ' empty');
       return;
     }
+    if (id === 'logs-msg') {
+      el.textContent = text || '';
+      el.className = 'logs-msg' + (isErr ? ' err' : '');
+      return;
+    }
     el.textContent = text || '';
     el.className = 'msg' + (isErr ? ' err' : '');
+  }
+
+  function setConfirmState(next) {
+    confirmState = next;
+    const isStop = next === 'stop';
+    const isClear = next === 'clear';
+    $('stop-btn').classList.toggle('hidden', isStop);
+    $('stop-confirm').classList.toggle('hidden', !isStop);
+    $('stop-cancel').classList.toggle('hidden', !isStop);
+    $('clear-btn').classList.toggle('hidden', isClear);
+    $('clear-confirm').classList.toggle('hidden', !isClear);
+    $('clear-cancel').classList.toggle('hidden', !isClear);
   }
 
   function syncSwitchLabels() {
@@ -1656,6 +1736,41 @@ def render_web_ui_html() -> str:
     return s;
   }
 
+  function entryKey(e) {
+    return [e.time || '', e.action || e.method || '', e.command || '', String(e.status || ''), e.ip || '', String(e.durationMs || '')].join('|');
+  }
+
+  function getFilteredLogs() {
+    const q = $('log-filter').value.trim().toLowerCase();
+    return allLogs.filter((e) => {
+      const isBad = !!(e.blocked || e.status >= 400);
+      if (statusFilter === 'blocked' && !isBad) return false;
+      if (statusFilter === 'ok' && isBad) return false;
+      if (!q) return true;
+      return (e.time + ' ' + e.action + ' ' + e.command + ' ' + e.ip + ' ' + (e.error || '')).toLowerCase().includes(q);
+    });
+  }
+
+  function csvCell(v) {
+    let s = String(v == null ? '' : v);
+    const ch = s.charAt(0);
+    const code = s.length ? s.charCodeAt(0) : 0;
+    if (ch === '=' || ch === '+' || ch === '-' || ch === '@' || code === 9 || code === 13) s = "'" + s;
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+
+  function downloadFile(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
+  }
+
   async function api(path, opts) {
     const o = Object.assign({ headers: {} }, opts || {});
     if (o.body && typeof o.body === 'object') {
@@ -1671,18 +1786,41 @@ def render_web_ui_html() -> str:
   }
 
   function showLogin() {
+    stopped = false;
+    setConfirmState('none');
     $('login-view').classList.remove('hidden');
     $('app-view').classList.add('hidden');
     $('app-view').classList.remove('is-locked');
+    $('stopped-banner').classList.add('hidden');
     if (timer) { clearInterval(timer); timer = null; }
   }
 
+  function showStopped() {
+    stopped = true;
+    setConfirmState('none');
+    if (timer) { clearInterval(timer); timer = null; }
+    $('pw-warn').classList.add('hidden');
+    $('perm-card').classList.add('hidden');
+    $('ka-section').classList.add('hidden');
+    $('logs-card').classList.add('hidden');
+    $('stop-wrap').classList.add('hidden');
+    $('refresh-all').disabled = true;
+    const grid = document.querySelector('.grid');
+    if (grid) grid.classList.add('hidden');
+    $('stopped-banner').classList.remove('hidden');
+  }
+
   function showApp(state) {
+    if (stopped) return;
     csrf = state.csrf || csrf;
     const mustChange = !!state.mustChangePassword;
     $('login-view').classList.add('hidden');
     $('app-view').classList.remove('hidden');
     $('app-view').classList.toggle('is-locked', mustChange);
+    $('stopped-banner').classList.add('hidden');
+    const grid = document.querySelector('.grid');
+    if (grid) grid.classList.remove('hidden');
+    $('refresh-all').disabled = false;
     $('title').textContent = 'fik v' + state.version + ' · ' + state.mode;
     const metaParts = ['Root: ' + state.home, 'MCP: ' + (state.mcpUrl || '/mcp')];
     if (state.privilegesDropped) metaParts.push('OS user: nobody');
@@ -1706,6 +1844,7 @@ def render_web_ui_html() -> str:
     $('perm-card').classList.toggle('hidden', mustChange);
     $('ka-section').classList.toggle('hidden', mustChange);
     $('logs-card').classList.toggle('hidden', mustChange);
+    $('stop-wrap').classList.toggle('hidden', mustChange);
     for (const k of PERM_KEYS) {
       $('perm-' + k).checked = !!(state.permissions && state.permissions[k]);
     }
@@ -1740,9 +1879,23 @@ def render_web_ui_html() -> str:
     }
   }
 
+  function addDetailItem(grid, label, value, isWide, isErr) {
+    const wrap = document.createElement('div');
+    wrap.className = 'detail-item' + (isWide ? ' detail-wide' : '');
+    const lbl = document.createElement('span');
+    lbl.className = 'detail-label';
+    lbl.textContent = label;
+    const val = document.createElement('span');
+    val.className = 'detail-val' + (isErr ? ' err' : '');
+    val.textContent = value;
+    wrap.appendChild(lbl);
+    wrap.appendChild(val);
+    grid.appendChild(wrap);
+  }
+
   function renderLogs() {
-    const q = $('log-filter').value.trim().toLowerCase();
-    const rows = q ? allLogs.filter((e) => (e.time + ' ' + e.action + ' ' + e.command + ' ' + e.ip + ' ' + (e.error || '')).toLowerCase().includes(q)) : allLogs;
+    const q = $('log-filter').value.trim();
+    const rows = getFilteredLogs();
     const blockedCount = rows.filter((e) => e.blocked || e.status >= 400).length;
     const countEl = $('log-count');
     if (countEl) {
@@ -1753,6 +1906,9 @@ def render_web_ui_html() -> str:
         countEl.textContent = blockedCount > 0 ? label + ' · ' + blockedCount + ' blocked' : label;
       }
     }
+    $('export-csv').disabled = !rows.length;
+    $('export-json').disabled = !rows.length;
+    $('clear-btn').disabled = !allLogs.length;
     const tb = $('logs-body');
     tb.textContent = '';
     if (!rows.length) {
@@ -1762,20 +1918,54 @@ def render_web_ui_html() -> str:
       td.className = 'empty-cell';
       const title = document.createElement('span');
       title.className = 'empty-title';
-      title.textContent = q ? 'No requests match this filter' : 'No requests recorded yet';
+      const hasFilter = !!(q || statusFilter !== 'all');
+      title.textContent = hasFilter ? 'No requests match the active filters' : 'No requests recorded yet';
       const sub = document.createElement('span');
       sub.className = 'empty-sub';
-      sub.textContent = q ? 'Clear or broaden your filter query to view recorded activity.' : 'Incoming MCP and REST API calls appear here automatically.';
+      sub.textContent = hasFilter ? 'Reset filters to see all recorded requests.' : 'Incoming MCP and REST API calls appear here automatically.';
       td.appendChild(title);
       td.appendChild(sub);
+      if (hasFilter) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'empty-btn';
+        btn.textContent = 'Clear filters';
+        btn.addEventListener('click', () => {
+          $('log-filter').value = '';
+          statusFilter = 'all';
+          for (const b of $('log-status-filter').querySelectorAll('button')) {
+            const active = b.getAttribute('data-status') === 'all';
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+          }
+          renderLogs();
+        });
+        td.appendChild(btn);
+      }
       tr.appendChild(td);
       tb.appendChild(tr);
       return;
     }
     for (const e of rows) {
+      const key = entryKey(e);
+      const isExpanded = expandedKey === key;
       const isBad = !!(e.blocked || e.status >= 400);
       const tr = document.createElement('tr');
-      if (isBad) tr.className = 'blocked';
+      tr.className = 'log-row' + (isBad ? ' blocked' : '') + (isExpanded ? ' expanded' : '');
+      tr.tabIndex = 0;
+      tr.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+
+      const toggleRow = () => {
+        expandedKey = expandedKey === key ? '' : key;
+        renderLogs();
+      };
+      tr.addEventListener('click', toggleRow);
+      tr.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          toggleRow();
+        }
+      });
 
       const tdTime = document.createElement('td');
       tdTime.className = 'time';
@@ -1790,8 +1980,7 @@ def render_web_ui_html() -> str:
 
       const tdCmd = document.createElement('td');
       tdCmd.className = 'cmd';
-      const cmdText = document.createTextNode(e.command || '-');
-      tdCmd.appendChild(cmdText);
+      tdCmd.appendChild(document.createTextNode(e.command || '-'));
       if (e.error) {
         const errSpan = document.createElement('span');
         errSpan.className = 'cmd-err';
@@ -1817,10 +2006,32 @@ def render_web_ui_html() -> str:
       tr.appendChild(tdIp);
 
       tb.appendChild(tr);
+
+      if (isExpanded) {
+        const dtr = document.createElement('tr');
+        dtr.className = 'detail-row';
+        const dtd = document.createElement('td');
+        dtd.colSpan = 6;
+        const grid = document.createElement('div');
+        grid.className = 'detail-grid';
+        addDetailItem(grid, 'Raw Timestamp (UTC)', e.time || '-', false, false);
+        addDetailItem(grid, 'Action / Method', (e.action || e.method || '-') + (e.method && e.action && e.action !== e.method ? ' (' + e.method + ')' : ''), false, false);
+        addDetailItem(grid, 'HTTP Status', e.blocked ? code + ' (Blocked)' : code, false, isBad);
+        addDetailItem(grid, 'Duration', e.durationMs !== undefined ? e.durationMs + 'ms' : '-', false, false);
+        addDetailItem(grid, 'Client IP', e.ip || '-', false, false);
+        addDetailItem(grid, 'Command / Path', e.command || '-', true, false);
+        if (e.error) {
+          addDetailItem(grid, 'Error / Block Reason', e.error, true, true);
+        }
+        dtd.appendChild(grid);
+        dtr.appendChild(dtd);
+        tb.appendChild(dtr);
+      }
     }
   }
 
   async function loadState() {
+    if (stopped) return false;
     const r = await api('/ui/api/state');
     if (r.status === 401) { showLogin(); return false; }
     if (r.ok && r.data.ok) { showApp(r.data); return true; }
@@ -1828,13 +2039,23 @@ def render_web_ui_html() -> str:
   }
 
   async function loadLogs() {
+    if (stopped) return;
     const r = await api('/ui/api/logs?limit=150');
     if (r.status === 401) { showLogin(); return; }
     if (r.ok && Array.isArray(r.data.entries)) {
       allLogs = r.data.entries;
+      const now = new Date().toISOString().slice(11, 19);
+      const upd = $('log-updated');
+      if (upd) upd.textContent = '· Updated ' + now + ' UTC';
       renderLogs();
     }
   }
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && confirmState !== 'none') {
+      setConfirmState('none');
+    }
+  });
 
   $('login-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -1853,11 +2074,84 @@ def render_web_ui_html() -> str:
     showLogin();
   });
 
+  $('stop-btn').addEventListener('click', () => setConfirmState('stop'));
+  $('stop-cancel').addEventListener('click', () => setConfirmState('none'));
+  $('stop-confirm').addEventListener('click', async () => {
+    $('stop-confirm').disabled = true;
+    const r = await api('/ui/api/stop', { method: 'POST' });
+    $('stop-confirm').disabled = false;
+    if (!r.ok) {
+      setConfirmState('none');
+      setMsg('perm-msg', r.data.error || 'Failed to stop session.', true);
+      return;
+    }
+    showStopped();
+  });
+
+  $('clear-btn').addEventListener('click', () => setConfirmState('clear'));
+  $('clear-cancel').addEventListener('click', () => setConfirmState('none'));
+  $('clear-confirm').addEventListener('click', async () => {
+    $('clear-confirm').disabled = true;
+    const r = await api('/ui/api/logs/clear', { method: 'POST' });
+    $('clear-confirm').disabled = false;
+    setConfirmState('none');
+    if (!r.ok) {
+      setMsg('logs-msg', r.data.error || 'Failed to clear logs.', true);
+      return;
+    }
+    allLogs = [];
+    expandedKey = '';
+    setMsg('logs-msg', 'Logs cleared.', false);
+    renderLogs();
+  });
+
+  $('export-csv').addEventListener('click', () => {
+    const rows = getFilteredLogs();
+    if (!rows.length) return;
+    const header = ['timestamp_utc', 'action', 'command_or_path', 'status', 'blocked', 'duration_ms', 'client_ip', 'error'];
+    const lines = [header.join(',')];
+    for (const e of rows) {
+      lines.push([
+        e.time || '',
+        e.action || e.method || '',
+        e.command || '',
+        e.status || '',
+        e.blocked ? 'true' : 'false',
+        e.durationMs !== undefined ? e.durationMs : '',
+        e.ip || '',
+        e.error || '',
+      ].map(csvCell).join(','));
+    }
+    const nl = String.fromCharCode(10);
+    downloadFile('fik-audit-log.csv', lines.join(nl) + nl, 'text/csv;charset=utf-8');
+    setMsg('logs-msg', 'Exported CSV.', false);
+  });
+
+  $('export-json').addEventListener('click', () => {
+    const rows = getFilteredLogs();
+    if (!rows.length) return;
+    const nl = String.fromCharCode(10);
+    downloadFile('fik-audit-log.json', JSON.stringify(rows, null, 2) + nl, 'application/json;charset=utf-8');
+    setMsg('logs-msg', 'Exported JSON.', false);
+  });
+
+  for (const btn of $('log-status-filter').querySelectorAll('button')) {
+    btn.addEventListener('click', () => {
+      statusFilter = btn.getAttribute('data-status') || 'all';
+      for (const b of $('log-status-filter').querySelectorAll('button')) {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      renderLogs();
+    });
+  }
+
   $('refresh-all').addEventListener('click', async () => { const ok = await loadState(); if (ok && !$('app-view').classList.contains('is-locked')) await loadLogs(); });
   $('logs-refresh').addEventListener('click', loadLogs);
   $('log-filter').addEventListener('input', renderLogs);
   $('auto-refresh').addEventListener('change', (ev) => {
-    if (ev.target.checked && !timer) timer = setInterval(loadLogs, 3000);
+    if (ev.target.checked && !timer && !stopped) timer = setInterval(loadLogs, 3000);
     if (!ev.target.checked && timer) { clearInterval(timer); timer = null; }
   });
 
@@ -2277,6 +2571,16 @@ def make_handler(config: dict[str, Any], runtime: dict[str, Any] | None = None):
                             with rt["lock"]:
                                 entries = list(rt["activity"][:limit])
                             self.send_json(200, {"ok": True, "entries": entries})
+                            return
+                        if pathname == "/ui/api/logs/clear" and method == "POST":
+                            clear_audit_logs(rt)
+                            self.send_json(200, {"ok": True, "cleared": True})
+                            return
+                        if pathname == "/ui/api/stop" and method == "POST":
+                            self.send_json(200, {"ok": True, "stopping": True})
+                            stopper = rt.get("onShutdown")
+                            if callable(stopper):
+                                threading.Timer(0.15, stopper, args=("stopped-via-web-ui",)).start()
                             return
                         if pathname == "/ui/api/permissions" and method == "POST":
                             body = self.read_json()
@@ -2949,6 +3253,7 @@ def run_serve(flags: dict[str, Any]) -> None:
             time.sleep(0.15)
             os._exit(0)
 
+    rt["onShutdown"] = _do_shutdown
     life_timer = threading.Timer(float(max_lifetime_sec), _do_shutdown, args=("max-session-lifetime-expired",))
     life_timer.daemon = True
     life_timer.start()
@@ -3257,6 +3562,17 @@ def append_audit_log(status: int, duration_ms: int, method: str, pathname: str, 
             os.write(fd, line.encode("utf-8"))
         finally:
             os.close(fd)
+    except Exception:
+        pass
+
+
+def clear_audit_logs(rt: dict[str, Any]) -> None:
+    with rt["lock"]:
+        rt["activity"] = []
+    try:
+        ensure_dirs()
+        fd = os.open(str(AUDIT_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
     except Exception:
         pass
 

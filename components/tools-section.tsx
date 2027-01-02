@@ -37,7 +37,7 @@ export function ToolsSection({ flags }: ToolsSectionProps) {
             MCP tools and REST endpoints
           </h2>
           <p className="text-sm text-slate-600">
-            Every tool is exposed on <code className="font-mono text-xs text-slate-900">/mcp</code> (JSON-RPC 2.0) and as a matching Bearer-authenticated endpoint.
+            Every tool is exposed on <code className="font-mono text-xs text-slate-900">/mcp</code> (JSON-RPC 2.0) and as a matching Bearer-authenticated endpoint. Defaults enable <code className="font-mono text-xs text-slate-900">no-sudo</code>, <code className="font-mono text-xs text-slate-900">no-root</code>, and root <code className="font-mono text-xs text-slate-900">read-only</code>; the operator Web UI (<code className="font-mono text-xs text-slate-900">/</code>, <code className="font-mono text-xs text-slate-900">/ui</code>) is isolated from the agent key.
           </p>
         </div>
 

@@ -199,12 +199,16 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
     // Unauthenticated access rejected
     assert.equal((await req('GET', '/ui/api/state')).status, 401);
     assert.equal((await req('GET', '/ui/api/logs')).status, 401);
+    assert.equal((await req('POST', '/ui/api/logs/clear')).status, 401);
+    assert.equal((await req('POST', '/ui/api/stop')).status, 401);
 
     // Agent API key must NEVER access /ui/api/* or log in as password
     for (const [m, p, b] of [
       ['POST', '/ui/api/login', { password: key }],
       ['GET', '/ui/api/state', undefined],
       ['GET', '/ui/api/logs', undefined],
+      ['POST', '/ui/api/logs/clear', undefined],
+      ['POST', '/ui/api/stop', undefined],
       ['POST', '/ui/api/permissions', { readOnly: false }],
       ['POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'agent-hijack-password' }],
       ['POST', '/ui/api/keepalive', { mode: 'ping' }],
@@ -235,6 +239,8 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
     // Forced password change gate blocks controls and logs until changed
     assert.equal((await req('GET', '/ui/api/state', undefined, { Cookie: cookie })).status, 200);
     assert.equal((await req('GET', '/ui/api/logs', undefined, { Cookie: cookie })).status, 403);
+    assert.equal((await req('POST', '/ui/api/logs/clear', undefined, { Cookie: cookie, 'X-FIK-CSRF': csrf })).status, 403);
+    assert.equal((await req('POST', '/ui/api/stop', undefined, { Cookie: cookie, 'X-FIK-CSRF': csrf })).status, 403);
     assert.equal((await req('POST', '/ui/api/permissions', { noSudo: true }, { Cookie: cookie, 'X-FIK-CSRF': csrf })).status, 403);
     assert.equal((await req('POST', '/ui/api/keepalive', { mode: 'ping' }, { Cookie: cookie, 'X-FIK-CSRF': csrf })).status, 403);
 
@@ -310,6 +316,38 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
     assert.ok(entries.some((e) => String(e.command || '').includes('echo ok')));
     assert.ok(entries.some((e) => String(e.command || '').includes('sudo id') && e.blocked === true && /no-sudo/i.test(String(e.error || ''))));
     assert.ok(!logs.text.includes(key) && !logs.text.includes('custom-password-1') && !logs.text.includes(initialPw));
+
+    // CSRF required for /ui/api/logs/clear and /ui/api/stop
+    assert.equal((await req('POST', '/ui/api/logs/clear', undefined, { Cookie: activeCookie })).status, 403);
+    assert.equal((await req('POST', '/ui/api/stop', undefined, { Cookie: activeCookie })).status, 403);
+
+    // Clear logs clears both in-memory activity list and audit.log
+    const cleared = await req('POST', '/ui/api/logs/clear', undefined, uiHdrs);
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.json?.cleared, true);
+    const afterClear = await req('GET', '/ui/api/logs?limit=50', undefined, { Cookie: activeCookie });
+    assert.equal(afterClear.status, 200);
+    assert.equal(((afterClear.json?.entries as unknown[]) || []).length, 0);
+    const auditPath = path.join(home, '.fik', 'audit.log');
+    if (fs.existsSync(auditPath)) {
+      assert.equal(fs.readFileSync(auditPath, 'utf8'), '');
+    }
+
+    // Stop session returns ok/stopping and shuts down server cleanly
+    const stopped = await req('POST', '/ui/api/stop', undefined, uiHdrs);
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.json?.stopping, true);
+    let exited = false;
+    for (let i = 0; i < 25; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      try {
+        await fetch(`http://127.0.0.1:${port}/health`);
+      } catch {
+        exited = true;
+        break;
+      }
+    }
+    assert.equal(exited, true, `${label} server did not stop after POST /ui/api/stop`);
   } finally {
     try {
       child.kill('SIGTERM');
