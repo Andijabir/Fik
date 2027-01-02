@@ -2826,7 +2826,7 @@ func printBanner(st stateFile) {
 	if uiURL == "" {
 		uiURL = st.TunnelURL + "/"
 	}
-	fmt.Printf("Web UI:   %s  (wait ~60s if browser shows NXDOMAIN)\n", uiURL)
+	fmt.Printf("Web UI:   %s  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)\n", uiURL)
 	if st.UIPassword != "" {
 		fmt.Printf("Password: %s  (expires in 5m; forced change on first login, min %d chars)\n", st.UIPassword, uiMinPasswordLen)
 	}

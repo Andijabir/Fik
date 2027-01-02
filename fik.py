@@ -2790,7 +2790,7 @@ def print_banner(state: dict[str, Any]) -> None:
     print(border)
     print("fik is live. Paste this into your AI agent to install the MCP:")
     print(border)
-    print(f"Web UI:   {state.get('uiUrl') or state['tunnelUrl'] + '/'}  (wait ~60s if browser shows NXDOMAIN)")
+    print(f"Web UI:   {state.get('uiUrl') or state['tunnelUrl'] + '/'}  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)")
     if state.get("uiPassword"):
         print(f"Password: {state['uiPassword']}  (expires in 5m; must change on first login, min 12 chars)")
     print(f"MCP URL:  {state['mcpUrl']}")

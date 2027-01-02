@@ -40,8 +40,8 @@ const TROUBLESHOOTING_ITEMS = [
   {
     title: 'Browser shows DNS_PROBE_FINISHED_NXDOMAIN',
     symptom: 'Web UI link fails to load right after start fik, even though fik doctor shows HTTP 200',
-    cause: 'Opening a brand-new trycloudflare.com URL too early can hit DNS propagation lag or negative DNS caching on your local ISP/OS resolver.',
-    fix: `Wait at least 60 seconds after start fik, then reload or open in an Incognito window.\n\nIf it stays cached, confirm the tunnel is live from the host:\nfik status\nfik doctor`,
+    cause: 'Each quick tunnel creates a brand-new trycloudflare.com subdomain. Opening it before your ISP/OS resolver catches up triggers negative DNS caching (keeping NXDOMAIN stuck for minutes).',
+    fix: `Fastest fix (browser): enable Secure DNS -> Cloudflare (1.1.1.1) in Chrome/Edge settings.\n\nIf already cached on Windows, flush DNS instead of waiting:\nipconfig /flushdns\n\nOn default ISP DNS, wait ~60s before opening the link. Confirm the tunnel is live with:\nfik status\nfik doctor`,
   },
 ];
 

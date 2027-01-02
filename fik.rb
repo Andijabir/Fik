@@ -1181,7 +1181,7 @@ def print_banner(state)
   puts border
   puts 'fik is live. Paste this into your AI agent to install the MCP:'
   puts border
-  puts "Web UI:   #{state['uiUrl'] || "#{state['tunnelUrl']}/"}  (wait ~60s if browser shows NXDOMAIN)"
+  puts "Web UI:   #{state['uiUrl'] || "#{state['tunnelUrl']}/"}  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)"
   puts "Password: #{state['uiPassword']}  (expires in 5m; must change on first login, min 12 chars)" if state['uiPassword']
   puts "MCP URL:  #{state['mcpUrl']}"
   puts "API URL:  #{state['apiUrl']}"

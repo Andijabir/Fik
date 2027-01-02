@@ -2886,7 +2886,7 @@ function printBanner(state) {
   console.log(border);
   console.log('fik is live. Paste this into your AI agent to install the MCP:');
   console.log(border);
-  console.log(`Web UI:   ${state.uiUrl || state.tunnelUrl + '/'}  (wait ~60s if browser shows NXDOMAIN)`);
+  console.log(`Web UI:   ${state.uiUrl || state.tunnelUrl + '/'}  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)`);
   if (state.uiPassword) {
     console.log(`Password: ${state.uiPassword}  (expires in 5m; must change on first login, min 12 chars)`);
   }

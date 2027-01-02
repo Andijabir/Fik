@@ -72,7 +72,7 @@ Start the API, MCP server, and temporary Cloudflare Tunnel:
 start fik
 ```
 
-Copy the printed block (Web UI link, temporary 6-digit startup code, MCP URL, REST API URL, Bearer API key, session expiry time, and JSON config). Wait at least 60 seconds after starting before opening the Web UI link if your browser shows `DNS_PROBE_FINISHED_NXDOMAIN` while the new `trycloudflare.com` DNS record propagates (try an Incognito window or `1.1.1.1` DNS if it stays cached). Open the Web UI URL (`/` or `/ui`) on the same tunnel link, sign in with the startup code (expires after 5 minutes), and set your own password (minimum 12 characters). Controls and logs stay locked until the startup code is replaced.
+Copy the printed block (Web UI link, temporary 6-digit startup code, MCP URL, REST API URL, Bearer API key, session expiry time, and JSON config). If your browser shows `DNS_PROBE_FINISHED_NXDOMAIN`, the fastest fix is enabling Secure DNS (`1.1.1.1` Cloudflare) in your browser settings to bypass slow ISP DNS caching—otherwise wait ~60 seconds before opening the link (opening it too early can negatively cache `NXDOMAIN` for minutes; on Windows, run `ipconfig /flushdns` to clear it). Open the Web UI URL (`/` or `/ui`) on the same tunnel link, sign in with the startup code (expires after 5 minutes), and set your own password (minimum 12 characters). Controls and logs stay locked until the startup code is replaced.
 
 From the Web UI you can:
 - Change the Web UI password (minimum 12 characters; stored as a salted SHA-256 hash in memory, never written in plaintext to `~/.fik/state.json`)
