@@ -247,15 +247,15 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
     // CSRF required on authenticated POST
     assert.equal((await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'custom-password-1' }, { Cookie: cookie })).status, 403);
 
-    // Password policy enforces minimum 12 characters
-    const shortPw = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: '12345678901' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    // Password policy enforces minimum 6 characters
+    const shortPw = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: '12345' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
     assert.equal(shortPw.status, 400);
-    const changed = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: 'custom-password-1' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
-    assert.equal(changed.status, 200);
-    assert.equal(changed.json?.mustChangePassword, false);
-    csrf = String(changed.json?.csrf || '');
+    const exactSix = await req('POST', '/ui/api/password', { currentPassword: initialPw, newPassword: '654321' }, { Cookie: cookie, 'X-FIK-CSRF': csrf });
+    assert.equal(exactSix.status, 200);
+    assert.equal(exactSix.json?.mustChangePassword, false);
+    csrf = String(exactSix.json?.csrf || '');
     assert.equal((await req('POST', '/ui/api/login', { password: initialPw })).status, 401);
-    const relogin = await req('POST', '/ui/api/login', { password: 'custom-password-1' });
+    const relogin = await req('POST', '/ui/api/login', { password: '654321' });
     assert.equal(relogin.status, 200);
     assert.equal(relogin.json?.mustChangePassword, false);
     const activeCookie = (relogin.headers.get('set-cookie') || '').split(';')[0];
@@ -359,11 +359,11 @@ async function runWebUiSuite(label: 'node' | 'py', cmd: string, args: string[], 
   }
 }
 
-test('fik.mjs Web UI enforces API-key isolation, forced 12-char password change, CSRF, live permissions, keepalive, and audit logs', async () => {
+test('fik.mjs Web UI enforces API-key isolation, forced 6-char password change, CSRF, live permissions, keepalive, and audit logs', async () => {
   await runWebUiSuite('node', process.execPath, ['fik.mjs'], 19143);
 });
 
-test('fik.py Web UI enforces API-key isolation, forced 12-char password change, CSRF, live permissions, keepalive, and audit logs', async () => {
+test('fik.py Web UI enforces API-key isolation, forced 6-char password change, CSRF, live permissions, keepalive, and audit logs', async () => {
   await runWebUiSuite('py', 'python3', ['fik.py'], 19144);
 });
 

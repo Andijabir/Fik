@@ -33,7 +33,7 @@ const MAX_SHELL_OUTPUT = 128 * 1024;
 const MAX_SEARCH_FILES = 2000;
 const MAX_ACTIVITY_LOGS = 200;
 const UI_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-const UI_MIN_PASSWORD_LEN = 12;
+const UI_MIN_PASSWORD_LEN = 6;
 const UI_STARTUP_CODE_TTL_MS = 5 * 60 * 1000;
 const UI_LOCKOUT_THRESHOLD = 5;
 const UI_LOCKOUT_RESET_WINDOW_MS = 15 * 60 * 1000;
@@ -1673,7 +1673,7 @@ function renderWebUiHtml() {
     </div>
 
     <div id="pw-warn" class="notice hidden" role="status">
-      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 12 characters to unlock permissions, keepalive controls, and request logs.
+      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 6 characters to unlock permissions, keepalive controls, and request logs.
     </div>
 
     <div class="grid">
@@ -1755,9 +1755,9 @@ function renderWebUiHtml() {
             <div class="field">
               <div class="field-label">
                 <label for="pw-new">New password</label>
-                <span class="field-hint">Minimum 12 characters</span>
+                <span class="field-hint">Minimum 6 characters</span>
               </div>
-              <input id="pw-new" type="password" autocomplete="new-password" minlength="12" required />
+              <input id="pw-new" type="password" autocomplete="new-password" minlength="6" required />
             </div>
             <button class="primary" type="submit">Update password</button>
             <div id="pw-msg" class="msg" role="status"></div>
@@ -1914,7 +1914,7 @@ function renderWebUiHtml() {
   }
 
   async function api(path, opts) {
-    const o = Object.assign({ headers: {} }, opts || {});
+    const o = Object.assign({ headers: {}, credentials: 'same-origin' }, opts || {});
     if (o.body && typeof o.body === 'object') {
       o.headers['Content-Type'] = 'application/json';
       o.body = JSON.stringify(o.body);
@@ -1922,9 +1922,13 @@ function renderWebUiHtml() {
     if (csrf && o.method && o.method !== 'GET') {
       o.headers['X-FIK-CSRF'] = csrf;
     }
-    const r = await fetch(path, o);
-    const data = await r.json().catch(() => ({}));
-    return { ok: r.ok, status: r.status, data };
+    try {
+      const r = await fetch(path, o);
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, status: r.status, data };
+    } catch {
+      return { ok: false, status: 0, data: { error: 'Network error. Check your tunnel connection and try again.' } };
+    }
   }
 
   function showLogin() {
@@ -2201,12 +2205,19 @@ function renderWebUiHtml() {
 
   $('login-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const btn = $('login-form').querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
     setMsg('login-msg', '', true);
     const r = await api('/ui/api/login', { method: 'POST', body: { password: $('login-pass').value } });
+    if (btn) btn.disabled = false;
     if (!r.ok) { setMsg('login-msg', r.data.error || 'Invalid password.', true); return; }
     $('login-pass').value = '';
     csrf = r.data.csrf || '';
-    await loadState();
+    const loaded = await loadState();
+    if (!loaded) {
+      setMsg('login-msg', 'Signed in, but the session cookie was not saved. Open this HTTPS link directly in a browser tab with cookies enabled.', true);
+      return;
+    }
     if (!r.data.mustChangePassword) await loadLogs();
   });
 
@@ -2327,7 +2338,7 @@ function renderWebUiHtml() {
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
-    if (nw.length < 12) { setMsg('pw-msg', 'New password must be at least 12 characters.', true); return; }
+    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';
@@ -3219,7 +3230,7 @@ function printBanner(state) {
   console.log(border);
   console.log(`Web UI:   ${state.uiUrl || state.tunnelUrl + '/'}  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)`);
   if (state.uiPassword) {
-    console.log(`Password: ${state.uiPassword}  (expires in 5m; must change on first login, min 12 chars)`);
+    console.log(`Password: ${state.uiPassword}  (expires in 5m; must change on first login, min 6 chars)`);
   }
   console.log(`MCP URL:  ${state.mcpUrl}`);
   console.log(`API URL:  ${state.apiUrl}`);

@@ -44,7 +44,7 @@ const (
 	maxSearchFiles        = 2000
 	maxActivityLogs       = 200
 	uiSessionTTL            = 24 * time.Hour
-	uiMinPasswordLen        = 12
+	uiMinPasswordLen        = 6
 	uiStartupCodeTTL        = 5 * time.Minute
 	uiLockoutThreshold      = 5
 	uiLockoutResetWindow    = 15 * time.Minute
@@ -1700,7 +1700,7 @@ func renderWebUIHTML() string {
     </div>
 
     <div id="pw-warn" class="notice hidden" role="status">
-      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 12 characters to unlock permissions, keepalive controls, and request logs.
+      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 6 characters to unlock permissions, keepalive controls, and request logs.
     </div>
 
     <div class="grid">
@@ -1782,9 +1782,9 @@ func renderWebUIHTML() string {
             <div class="field">
               <div class="field-label">
                 <label for="pw-new">New password</label>
-                <span class="field-hint">Minimum 12 characters</span>
+                <span class="field-hint">Minimum 6 characters</span>
               </div>
-              <input id="pw-new" type="password" autocomplete="new-password" minlength="12" required />
+              <input id="pw-new" type="password" autocomplete="new-password" minlength="6" required />
             </div>
             <button class="primary" type="submit">Update password</button>
             <div id="pw-msg" class="msg" role="status"></div>
@@ -1941,7 +1941,7 @@ func renderWebUIHTML() string {
   }
 
   async function api(path, opts) {
-    const o = Object.assign({ headers: {} }, opts || {});
+    const o = Object.assign({ headers: {}, credentials: 'same-origin' }, opts || {});
     if (o.body && typeof o.body === 'object') {
       o.headers['Content-Type'] = 'application/json';
       o.body = JSON.stringify(o.body);
@@ -1949,9 +1949,13 @@ func renderWebUIHTML() string {
     if (csrf && o.method && o.method !== 'GET') {
       o.headers['X-FIK-CSRF'] = csrf;
     }
-    const r = await fetch(path, o);
-    const data = await r.json().catch(() => ({}));
-    return { ok: r.ok, status: r.status, data };
+    try {
+      const r = await fetch(path, o);
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, status: r.status, data };
+    } catch {
+      return { ok: false, status: 0, data: { error: 'Network error. Check your tunnel connection and try again.' } };
+    }
   }
 
   function showLogin() {
@@ -2228,12 +2232,19 @@ func renderWebUIHTML() string {
 
   $('login-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const btn = $('login-form').querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
     setMsg('login-msg', '', true);
     const r = await api('/ui/api/login', { method: 'POST', body: { password: $('login-pass').value } });
+    if (btn) btn.disabled = false;
     if (!r.ok) { setMsg('login-msg', r.data.error || 'Invalid password.', true); return; }
     $('login-pass').value = '';
     csrf = r.data.csrf || '';
-    await loadState();
+    const loaded = await loadState();
+    if (!loaded) {
+      setMsg('login-msg', 'Signed in, but the session cookie was not saved. Open this HTTPS link directly in a browser tab with cookies enabled.', true);
+      return;
+    }
     if (!r.data.mustChangePassword) await loadLogs();
   });
 
@@ -2354,7 +2365,7 @@ func renderWebUIHTML() string {
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
-    if (nw.length < 12) { setMsg('pw-msg', 'New password must be at least 12 characters.', true); return; }
+    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';

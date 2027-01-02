@@ -434,7 +434,7 @@ export function formatTerminalOutput(bundle: AgentConfigBundle, preset: AgentPre
     'fik is live. Paste this into your AI agent to install the MCP:',
     border,
     `Web UI:   ${bundle.tunnelUrl}/  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)`,
-    'Password: <6-digit startup code>  (expires in 5m; must change on first login, min 12 chars)',
+    'Password: <6-digit startup code>  (expires in 5m; must change on first login, min 6 chars)',
     `MCP URL:  ${bundle.mcpUrl}`,
     `API URL:  ${bundle.apiUrl}`,
     `API Key:  ${bundle.apiKey}`,

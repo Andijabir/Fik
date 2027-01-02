@@ -38,7 +38,7 @@ MAX_SHELL_OUTPUT = 128 * 1024
 MAX_SEARCH_FILES = 2000
 MAX_ACTIVITY_LOGS = 200
 UI_SESSION_TTL_SEC = 24 * 60 * 60
-UI_MIN_PASSWORD_LEN = 12
+UI_MIN_PASSWORD_LEN = 6
 UI_STARTUP_CODE_TTL_SEC = 5 * 60
 UI_LOCKOUT_THRESHOLD = 5
 UI_LOCKOUT_RESET_WINDOW_SEC = 15 * 60
@@ -1195,7 +1195,7 @@ def print_banner(state)
   puts 'fik is live. Paste this into your AI agent to install the MCP:'
   puts border
   puts "Web UI:   #{state['uiUrl'] || "#{state['tunnelUrl']}/"}  (if NXDOMAIN: use 1.1.1.1 DNS or wait ~60s)"
-  puts "Password: #{state['uiPassword']}  (expires in 5m; must change on first login, min 12 chars)" if state['uiPassword']
+  puts "Password: #{state['uiPassword']}  (expires in 5m; must change on first login, min 6 chars)" if state['uiPassword']
   puts "MCP URL:  #{state['mcpUrl']}"
   puts "API URL:  #{state['apiUrl']}"
   puts "API Key:  #{state['apiKey']}"
@@ -1494,7 +1494,7 @@ def render_web_ui_html
     </div>
 
     <div id="pw-warn" class="notice hidden" role="status">
-      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 12 characters to unlock permissions, keepalive controls, and request logs.
+      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 6 characters to unlock permissions, keepalive controls, and request logs.
     </div>
 
     <div class="grid">
@@ -1576,9 +1576,9 @@ def render_web_ui_html
             <div class="field">
               <div class="field-label">
                 <label for="pw-new">New password</label>
-                <span class="field-hint">Minimum 12 characters</span>
+                <span class="field-hint">Minimum 6 characters</span>
               </div>
-              <input id="pw-new" type="password" autocomplete="new-password" minlength="12" required />
+              <input id="pw-new" type="password" autocomplete="new-password" minlength="6" required />
             </div>
             <button class="primary" type="submit">Update password</button>
             <div id="pw-msg" class="msg" role="status"></div>
@@ -1735,7 +1735,7 @@ def render_web_ui_html
   }
 
   async function api(path, opts) {
-    const o = Object.assign({ headers: {} }, opts || {});
+    const o = Object.assign({ headers: {}, credentials: 'same-origin' }, opts || {});
     if (o.body && typeof o.body === 'object') {
       o.headers['Content-Type'] = 'application/json';
       o.body = JSON.stringify(o.body);
@@ -1743,9 +1743,13 @@ def render_web_ui_html
     if (csrf && o.method && o.method !== 'GET') {
       o.headers['X-FIK-CSRF'] = csrf;
     }
-    const r = await fetch(path, o);
-    const data = await r.json().catch(() => ({}));
-    return { ok: r.ok, status: r.status, data };
+    try {
+      const r = await fetch(path, o);
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, status: r.status, data };
+    } catch {
+      return { ok: false, status: 0, data: { error: 'Network error. Check your tunnel connection and try again.' } };
+    }
   }
 
   function showLogin() {
@@ -2022,12 +2026,19 @@ def render_web_ui_html
 
   $('login-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const btn = $('login-form').querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
     setMsg('login-msg', '', true);
     const r = await api('/ui/api/login', { method: 'POST', body: { password: $('login-pass').value } });
+    if (btn) btn.disabled = false;
     if (!r.ok) { setMsg('login-msg', r.data.error || 'Invalid password.', true); return; }
     $('login-pass').value = '';
     csrf = r.data.csrf || '';
-    await loadState();
+    const loaded = await loadState();
+    if (!loaded) {
+      setMsg('login-msg', 'Signed in, but the session cookie was not saved. Open this HTTPS link directly in a browser tab with cookies enabled.', true);
+      return;
+    }
     if (!r.data.mustChangePassword) await loadLogs();
   });
 
@@ -2148,7 +2159,7 @@ def render_web_ui_html
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
-    if (nw.length < 12) { setMsg('pw-msg', 'New password must be at least 12 characters.', true); return; }
+    if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';
