@@ -131,6 +131,15 @@ async function runRuntimeSuite(label: 'node' | 'py', cmd: string, args: string[]
     assert.equal(((searchRes.json?.matches as unknown[]) || []).length, 1);
     assert.equal((await req('DELETE', '/api/v1/fs/delete', { path: 'sub', recursive: true })).status, 200);
     assert.equal((await req('DELETE', '/api/v1/fs/delete', { path: 'missing.txt' })).status, 400);
+
+    // cpanel_uapi returns a clear non-cPanel error when uapi binary is unavailable
+    if (!fs.existsSync('/usr/bin/uapi')) {
+      const uapiRes = await req('POST', '/api/v1/cpanel/uapi', { module: 'DomainInfo', func: 'list_domains' });
+      assert.equal(uapiRes.status, 400);
+      assert.match(uapiRes.text, /not available/i);
+      assert.match(uapiRes.text, /not a cPanel/i);
+      assert.doesNotMatch(uapiRes.text, /ENOENT/);
+    }
   } finally {
     try {
       child.kill('SIGTERM');
@@ -556,7 +565,13 @@ async function runRootDefaultsAndDropSuite(label: 'node' | 'py', cmd: string, ar
     assert.equal(infoDrop.json?.effectiveUser, 'nobody', `${label} host_info must report effectiveUser=nobody`);
     assert.equal((await apiReq(portBase + 1, 'POST', '/api/v1/fs/write', { path: 'nope.txt', content: 'x' })).status, 400, `${label} fs_write into root-owned 0755 dir must fail`);
     assert.equal((await apiReq(portBase + 1, 'DELETE', '/api/v1/fs/delete', { path: 'public.txt' })).status, 400, `${label} fs_delete in root-owned 0755 dir must fail`);
-    assert.equal((await apiReq(portBase + 1, 'GET', '/api/v1/logs/tail?path=fik')).status, 400, `${label} log_tail shortcut fik must be blocked under root+noRoot`);
+    const logBlocked = await apiReq(portBase + 1, 'GET', '/api/v1/logs/tail?path=fik');
+    assert.equal(logBlocked.status, 400, `${label} log_tail shortcut fik must be blocked under root+noRoot`);
+    assert.match(logBlocked.text, /fik logs/, `${label} log_tail shortcut error must mention fik logs`);
+    assert.match(logBlocked.text, /--allow-root/, `${label} log_tail shortcut error must mention --allow-root`);
+    const procDrop = await apiReq(portBase + 1, 'GET', '/api/v1/proc/list');
+    assert.equal(procDrop.status, 200, `${label} proc_list failed under root+noRoot`);
+    assert.match(String(procDrop.json?.note || ''), /nobody/, `${label} proc_list must note filtering to nobody`);
   } finally {
     try { cDrop.kill('SIGTERM'); } catch { /* already exited */ }
     await new Promise((r) => setTimeout(r, 150));

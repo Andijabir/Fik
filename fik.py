@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fik v1.5.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+"""fik v1.5.1 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 Requires Python 3.8+ (standard library only). Designed for cPanel, Plesk, DirectAdmin, and Linux/macOS shells.
 """
 
@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 REPO_URL = "https://github.com/Andijabir/Fik"
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -833,7 +833,7 @@ def get_tool_definitions(config: dict[str, Any]) -> list[dict[str, Any]]:
         tools.extend([
             {
                 "name": "fs_write",
-                "description": "Create or overwrite a UTF-8 file inside the confined host root.",
+                "description": "Create or overwrite a UTF-8 file inside the confined host root (creates missing parent directories automatically).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1121,7 +1121,7 @@ def run_log_tail(config: dict[str, Any], source_path: Any = "tunnel", lines: Any
     key = source_path.strip() if isinstance(source_path, str) and source_path.strip() else "tunnel"
     if key in shortcuts:
         if get_drop_ids_if_needed(config):
-            raise ValueError("Internal fik log shortcuts are blocked when running as root with noRoot enabled.")
+            raise ValueError('Internal fik log shortcuts (fik, server, tunnel) are blocked when running as root with noRoot enabled because ~/.fik is owned by root. Run "fik logs <name>" on the host terminal, pass a log file path inside the host root, or start with --allow-root if you explicitly trust the agent.')
         target = shortcuts[key]
         label = key
         if not target.exists():
@@ -1174,7 +1174,13 @@ def run_proc_list(config: dict[str, Any] | None = None) -> dict[str, Any]:
             processes.append({"pid": int(m.group(1)), "cpu": m.group(2), "mem": m.group(3), "command": m.group(4)[:300]})
         else:
             processes.append({"pid": None, "cpu": "", "mem": "", "command": line[:300]})
-    return {"user": user or "current", "count": len(processes), "processes": processes}
+    out: dict[str, Any] = {"user": user or "current", "count": len(processes), "processes": processes}
+    if drop:
+        out["note"] = (
+            f'Filtered to effective user "{user}" because Fik is running as root with noRoot enabled. '
+            "Pass --allow-root to inspect all host processes."
+        )
+    return out
 
 
 def run_cron_list(config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1231,16 +1237,19 @@ def run_cpanel_uapi(config: dict[str, Any], module_name: Any, func_name: Any, ar
             argv.append(f"{k}={v}")
     drop = get_drop_ids_if_needed(config)
     kwargs = drop_subprocess_kwargs(drop)
-    proc = subprocess.run(
-        argv,
-        cwd=config["home"],
-        env=build_safe_child_env(config, drop),
-        capture_output=True,
-        text=True,
-        timeout=20,
-        shell=False,
-        **kwargs,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=config["home"],
+            env=build_safe_child_env(config, drop),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            shell=False,
+            **kwargs,
+        )
+    except FileNotFoundError:
+        raise ValueError('cPanel UAPI ("uapi") is not available on this host (not a cPanel environment or "uapi" is not in PATH).')
     parsed: Any
     try:
         parsed = json.loads(proc.stdout)

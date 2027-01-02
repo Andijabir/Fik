@@ -1,4 +1,4 @@
-// fik v1.5.0 - Zero-dependency standalone Go CLI exposing any web host as an
+// fik v1.5.1 - Zero-dependency standalone Go CLI exposing any web host as an
 // authenticated MCP server and REST API over a temporary Cloudflare Quick Tunnel.
 // Build: go build -o fik ./cmd/fik
 package main
@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	version               = "1.5.0"
+	version               = "1.5.1"
 	repoURL               = "https://github.com/Andijabir/Fik"
 	bgSessionName         = "fik-session"
 	kaSessionName         = "fik-keepalive"
@@ -848,7 +848,7 @@ func toolDefinitions(cfg config) []map[string]any {
 	}
 	if !cfg.ReadOnly {
 		tools = append(tools,
-			map[string]any{"name": "fs_write", "description": "Create or overwrite a UTF-8 file inside the confined host root.",
+			map[string]any{"name": "fs_write", "description": "Create or overwrite a UTF-8 file inside the confined host root (creates missing parent directories automatically).",
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, "required": []string{"path", "content"}, "additionalProperties": false}},
 			map[string]any{"name": "fs_patch", "description": "Apply an exact find-and-replace edit in a confined UTF-8 file.",
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "search": map[string]any{"type": "string"}, "replace": map[string]any{"type": "string"}, "replaceAll": map[string]any{"type": "boolean"}}, "required": []string{"path", "search", "replace"}, "additionalProperties": false}},
@@ -1206,7 +1206,7 @@ func runLogTail(cfg config, source string, lines int) (map[string]any, error) {
 	label := key
 	if p, ok := shortcuts[key]; ok {
 		if getDropIDsIfNeeded(cfg) != nil {
-			return nil, errors.New("Internal fik log shortcuts are blocked when running as root with noRoot enabled.")
+			return nil, errors.New(`Internal fik log shortcuts (fik, server, tunnel) are blocked when running as root with noRoot enabled because ~/.fik is owned by root. Run "fik logs <name>" on the host terminal, pass a log file path inside the host root, or start with --allow-root if you explicitly trust the agent.`)
 		}
 		target = p
 		if _, err := os.Stat(target); err != nil {
@@ -1309,7 +1309,11 @@ func runProcList(cfg config) map[string]any {
 	if username == "" {
 		username = "current"
 	}
-	return map[string]any{"user": username, "count": len(processes), "processes": processes}
+	out := map[string]any{"user": username, "count": len(processes), "processes": processes}
+	if drop != nil {
+		out["note"] = fmt.Sprintf(`Filtered to effective user %q because Fik is running as root with noRoot enabled. Pass --allow-root to inspect all host processes.`, username)
+	}
+	return out
 }
 
 func runCronList(cfg config) (map[string]any, error) {
@@ -1395,6 +1399,10 @@ func runCpanelUapi(cfg config, mod, fn string, args map[string]any) (map[string]
 	uapiBin := "uapi"
 	if _, err := os.Stat("/usr/bin/uapi"); err == nil {
 		uapiBin = "/usr/bin/uapi"
+	} else if found, err := exec.LookPath("uapi"); err == nil {
+		uapiBin = found
+	} else {
+		return nil, errors.New(`cPanel UAPI ("uapi") is not available on this host (not a cPanel environment or "uapi" is not in PATH).`)
 	}
 	argv := []string{"--output=json", mod, fn}
 	for k, v := range args {

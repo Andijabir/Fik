@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
-# fik v1.5.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+# fik v1.5.1 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 # Requires Ruby 2.7+ (standard library only). Designed for cPanel, Plesk, DirectAdmin, and Linux/macOS shells.
 
 require 'digest'
@@ -19,7 +19,7 @@ require 'tmpdir'
 require 'uri'
 require 'webrick'
 
-VERSION = '1.5.0'
+VERSION = '1.5.1'
 REPO_URL = 'https://github.com/Andijabir/Fik'
 FIK_DIR = File.join(Dir.home, '.fik')
 BIN_DIR = File.join(FIK_DIR, 'bin')
@@ -611,7 +611,7 @@ def tool_definitions(config)
 
   unless config[:read_only]
     tools.concat([
-      { name: 'fs_write', description: 'Create or overwrite a UTF-8 file inside the confined host root.',
+      { name: 'fs_write', description: 'Create or overwrite a UTF-8 file inside the confined host root (creates missing parent directories automatically).',
         inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: %w[path content], additionalProperties: false } },
       { name: 'fs_patch', description: 'Apply an exact find-and-replace edit in a confined UTF-8 file.',
         inputSchema: { type: 'object', properties: { path: { type: 'string' }, search: { type: 'string' }, replace: { type: 'string' }, replaceAll: { type: 'boolean' } }, required: %w[path search replace], additionalProperties: false } },
@@ -799,7 +799,7 @@ def run_log_tail(config, source_path = 'tunnel', lines = 50, dropped = false)
   key = source_path.is_a?(String) && !source_path.strip.empty? ? source_path.strip : 'tunnel'
   if shortcuts.key?(key)
     if get_drop_ids_if_needed(config)
-      raise 'Internal fik log shortcuts are blocked when running as root with noRoot enabled.'
+      raise 'Internal fik log shortcuts (fik, server, tunnel) are blocked when running as root with noRoot enabled because ~/.fik is owned by root. Run "fik logs <name>" on the host terminal, pass a log file path inside the host root, or start with --allow-root if you explicitly trust the agent.'
     end
 
     target = shortcuts[key]
@@ -837,7 +837,11 @@ def run_proc_list(config)
       { pid: nil, cpu: '', mem: '', command: line[0, 300] }
     end
   end
-  { user: user.empty? ? 'current' : user, count: processes.length, processes: processes }
+  out = { user: user.empty? ? 'current' : user, count: processes.length, processes: processes }
+  if drop
+    out[:note] = "Filtered to effective user \"#{user}\" because Fik is running as root with noRoot enabled. Pass --allow-root to inspect all host processes."
+  end
+  out
 rescue StandardError
   { user: 'current', count: 0, processes: [] }
 end
@@ -887,7 +891,14 @@ def run_cpanel_uapi(config, module_name, func_name, args_obj = {})
       argv << "#{k}=#{v}"
     end
   end
-  stdout, stderr, status, = capture_with_drop(config, argv, config[:home], 20)
+  if !File.exist?('/usr/bin/uapi') && !which('uapi')
+    raise 'cPanel UAPI ("uapi") is not available on this host (not a cPanel environment or "uapi" is not in PATH).'
+  end
+  begin
+    stdout, stderr, status, = capture_with_drop(config, argv, config[:home], 20)
+  rescue Errno::ENOENT
+    raise 'cPanel UAPI ("uapi") is not available on this host (not a cPanel environment or "uapi" is not in PATH).'
+  end
   parsed = begin
     JSON.parse(stdout)
   rescue StandardError

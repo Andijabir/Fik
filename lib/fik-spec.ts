@@ -19,7 +19,7 @@ export interface FikToolSpec {
   exampleArgs: Record<string, unknown>;
 }
 
-export const FIK_VERSION = '1.5.0';
+export const FIK_VERSION = '1.5.1';
 export const FIK_REPO_URL = 'https://github.com/Andijabir/Fik';
 export const FIK_RAW_BASE = 'https://raw.githubusercontent.com/Andijabir/Fik/main';
 

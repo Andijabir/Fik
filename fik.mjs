@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// fik v1.5.0 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
+// fik v1.5.1 - Zero-dependency MCP + REST API host bridge over Cloudflare Quick Tunnel.
 // Requires Node.js 18+. Designed for cPanel, Plesk, DirectAdmin, and standard Linux/macOS shells.
 
 import http from 'node:http';
@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 const FIK_DIR = path.join(os.homedir(), '.fik');
 const BIN_DIR = path.join(FIK_DIR, 'bin');
 const STATE_FILE = path.join(FIK_DIR, 'state.json');
@@ -844,7 +844,7 @@ function getToolDefinitions(config) {
     tools.push(
       {
         name: 'fs_write',
-        description: 'Create or overwrite a UTF-8 file inside the confined host root.',
+        description: 'Create or overwrite a UTF-8 file inside the confined host root (creates missing parent directories automatically).',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1167,7 +1167,7 @@ function runLogTail(config, sourcePath = 'tunnel', lines = 50) {
 
   if (isShortcut) {
     if (getDropIdsIfNeeded(config)) {
-      throw new Error('Internal fik log shortcuts are blocked when running as root with noRoot enabled.');
+      throw new Error('Internal fik log shortcuts (fik, server, tunnel) are blocked when running as root with noRoot enabled because ~/.fik is owned by root. Run "fik logs <name>" on the host terminal, pass a log file path inside the host root, or start with --allow-root if you explicitly trust the agent.');
     }
     target = shortcuts[key];
     if (!fs.existsSync(target)) {
@@ -1239,7 +1239,11 @@ async function runProcList(config) {
       if (!m) return { pid: null, cpu: '', mem: '', command: line };
       return { pid: Number(m[1]), cpu: m[2], mem: m[3], command: m[4].slice(0, 300) };
     });
-  return { user: selector || 'current', count: processes.length, processes };
+  const out = { user: selector || 'current', count: processes.length, processes };
+  if (drop) {
+    out.note = `Filtered to effective user "${selector}" because Fik is running as root with noRoot enabled. Pass --allow-root to inspect all host processes.`;
+  }
+  return out;
 }
 
 async function runCronList(config) {
@@ -1324,7 +1328,18 @@ async function runCpanelUapi(config, moduleName, funcName, argsObj = {}) {
     opts.uid = drop.uid;
     opts.gid = drop.gid;
   }
-  const { stdout, stderr } = await execFileAsync(uapiBin, argv, opts);
+  let stdout = '';
+  let stderr = '';
+  try {
+    const res = await execFileAsync(uapiBin, argv, opts);
+    stdout = res.stdout;
+    stderr = res.stderr;
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      throw new Error('cPanel UAPI ("uapi") is not available on this host (not a cPanel environment or "uapi" is not in PATH).');
+    }
+    throw err;
+  }
   let parsed = null;
   try {
     parsed = JSON.parse(stdout);
