@@ -1514,6 +1514,7 @@ func renderWebUIHTML() string {
   .field-label{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:5px}
   .field-label label{font-size:12px;font-weight:500;color:#334155}
   .field-hint{font-size:11px;color:#64748b}
+  .pw-divider{border-top:1px solid #e2e8f0;margin:14px 0 12px}
 
   /* App shell & top bar */
   .topbar{background:#fff;border-bottom:1px solid #e2e8f0}
@@ -1700,7 +1701,7 @@ func renderWebUIHTML() string {
     </div>
 
     <div id="pw-warn" class="notice hidden" role="status">
-      <strong>Password change required.</strong> Replace the temporary startup code with a password of at least 6 characters to unlock permissions, keepalive controls, and request logs.
+      <strong>Password change required.</strong> Enter your 6-digit startup code in step 1, then create and confirm a password of at least 6 characters to unlock controls and logs.
     </div>
 
     <div class="grid">
@@ -1770,23 +1771,31 @@ func renderWebUIHTML() string {
         </section>
 
         <section id="pw-section" class="section-block" aria-labelledby="pw-heading">
-          <h2 id="pw-heading">Password</h2>
-          <p class="sub">Stored as a salted SHA-256 hash in memory only.</p>
+          <h2 id="pw-heading">Change password</h2>
+          <p id="pw-sub" class="sub">Stored as a salted SHA-256 hash in memory only.</p>
           <form id="pw-form" style="margin-top:14px">
             <div class="field">
               <div class="field-label">
-                <label for="pw-cur">Current password</label>
+                <label id="pw-cur-label" for="pw-cur">Current password</label>
+                <span id="pw-cur-hint" class="field-hint">Verify identity</span>
               </div>
-              <input id="pw-cur" type="password" autocomplete="current-password" required />
+              <input id="pw-cur" type="password" autocomplete="current-password" placeholder="Enter current password" required />
+            </div>
+            <div class="pw-divider" aria-hidden="true"></div>
+            <div class="field">
+              <div class="field-label">
+                <label id="pw-new-label" for="pw-new">New password</label>
+                <span class="field-hint">Minimum 6 characters</span>
+              </div>
+              <input id="pw-new" type="password" autocomplete="new-password" minlength="6" placeholder="Choose a new password" required />
             </div>
             <div class="field">
               <div class="field-label">
-                <label for="pw-new">New password</label>
-                <span class="field-hint">Minimum 6 characters</span>
+                <label id="pw-confirm-label" for="pw-confirm">Confirm new password</label>
               </div>
-              <input id="pw-new" type="password" autocomplete="new-password" minlength="6" required />
+              <input id="pw-confirm" type="password" autocomplete="new-password" minlength="6" placeholder="Re-enter new password" required />
             </div>
-            <button class="primary" type="submit">Update password</button>
+            <button id="pw-submit" class="primary" type="submit">Update password</button>
             <div id="pw-msg" class="msg" role="status"></div>
           </form>
         </section>
@@ -2018,6 +2027,16 @@ func renderWebUIHTML() string {
     $('ka-section').classList.toggle('hidden', mustChange);
     $('logs-card').classList.toggle('hidden', mustChange);
     $('stop-wrap').classList.toggle('hidden', mustChange);
+    $('pw-heading').textContent = mustChange ? 'Set your password' : 'Change password';
+    $('pw-sub').textContent = mustChange
+      ? 'Verify the 6-digit startup code once, then choose and confirm your new password.'
+      : 'Stored as a salted SHA-256 hash in memory only.';
+    $('pw-cur-label').textContent = mustChange ? '1. 6-digit startup code' : 'Current password';
+    $('pw-cur-hint').textContent = mustChange ? 'From terminal banner' : 'Verify identity';
+    $('pw-cur').placeholder = mustChange ? 'e.g. 482910' : 'Enter current password';
+    $('pw-new-label').textContent = mustChange ? '2. New password' : 'New password';
+    $('pw-confirm-label').textContent = mustChange ? '3. Confirm new password' : 'Confirm new password';
+    $('pw-submit').textContent = mustChange ? 'Set password & unlock' : 'Update password';
     for (const k of PERM_KEYS) {
       $('perm-' + k).checked = !!(state.permissions && state.permissions[k]);
     }
@@ -2365,11 +2384,17 @@ func renderWebUIHTML() string {
     ev.preventDefault();
     const cur = $('pw-cur').value;
     const nw = $('pw-new').value;
+    const conf = $('pw-confirm').value;
     if (nw.length < 6) { setMsg('pw-msg', 'New password must be at least 6 characters.', true); return; }
+    if (nw !== conf) { setMsg('pw-msg', 'New passwords do not match.', true); return; }
+    const btn = $('pw-submit');
+    if (btn) btn.disabled = true;
     const r = await api('/ui/api/password', { method: 'POST', body: { currentPassword: cur, newPassword: nw } });
+    if (btn) btn.disabled = false;
     if (!r.ok) { setMsg('pw-msg', r.data.error || 'Failed to change password.', true); return; }
     $('pw-cur').value = '';
     $('pw-new').value = '';
+    $('pw-confirm').value = '';
     csrf = r.data.csrf || csrf;
     setMsg('pw-msg', 'Password updated.', false);
     const ok = await loadState();
