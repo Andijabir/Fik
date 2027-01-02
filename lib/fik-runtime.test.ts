@@ -655,3 +655,58 @@ test('tar validation logic accepts only safe regular cloudflared entry', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('fik.mjs and fik.py retry cloudflared with --protocol http2 on default failure', () => {
+  for (const [label, cmd, args] of [
+    ['node', process.execPath, ['fik.mjs']],
+    ['py', 'python3', ['fik.py']],
+  ] as const) {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), `fik-cf-${label}-`));
+    const tmpHome = path.join(tmpBase, 'home');
+    const tmpBin = path.join(tmpBase, 'bin');
+    const callsLog = path.join(tmpBase, 'calls.log');
+    fs.mkdirSync(tmpHome, { recursive: true });
+    fs.mkdirSync(tmpBin, { recursive: true });
+
+    const fakeCf = path.join(tmpBin, 'cloudflared');
+    fs.writeFileSync(
+      fakeCf,
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "--version" ]; then echo "cloudflared version fake"; exit 0; fi',
+        `echo "$@" >> "${callsLog}"`,
+        'case " $* " in',
+        '  *" --protocol http2 "*)',
+        '    echo "INF https://fallback-ok-123.trycloudflare.com"',
+        '    echo "INF Registered tunnel connection connIndex=0"',
+        '    sleep 30',
+        '    ;;',
+        '  *)',
+        '    echo "INF precheck complete suggested_protocol=quic"',
+        '    exit 1',
+        '    ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    const env = { ...process.env, HOME: tmpHome, PATH: `${tmpBin}:${process.env.PATH || ''}` };
+    try {
+      const out = execFileSync(cmd, [...args, 'start'], { env, encoding: 'utf8', timeout: 20000 });
+      assert.match(out, /retrying with --protocol http2/i, `${label} did not log http2 fallback`);
+      assert.ok(out.includes('https://fallback-ok-123.trycloudflare.com'), `${label} missing fallback tunnel URL`);
+      const calls = fs.readFileSync(callsLog, 'utf8').trim().split('\n');
+      assert.equal(calls.length, 2, `${label} expected 2 cloudflared calls, got ${calls.length}`);
+      assert.ok(!calls[0].includes('--protocol http2'), `${label} first call should use default protocol`);
+      assert.ok(calls[1].includes('--protocol http2'), `${label} second call must pass --protocol http2`);
+    } finally {
+      try {
+        execFileSync(cmd, [...args, 'stop'], { env, stdio: 'ignore' });
+      } catch {
+        // Ignore cleanup errors
+      }
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }
+});

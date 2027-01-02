@@ -2943,13 +2943,13 @@ async function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function startTunnel(cloudflaredBin, localPort) {
+async function startTunnelAttempt(cloudflaredBin, localPort, extraArgs, timeoutMs) {
   // Redirect stdout/stderr to a regular file (never a pipe) so cloudflared cannot
   // hit SIGPIPE/EPIPE and exit after "start fik" returns to the shell prompt.
   const logFd = fs.openSync(TUNNEL_LOG_FILE, 'w', 0o600);
   const child = spawn(
     cloudflaredBin,
-    ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${localPort}`],
+    ['tunnel', '--no-autoupdate', ...extraArgs, '--url', `http://127.0.0.1:${localPort}`],
     {
       stdio: ['ignore', logFd, logFd],
       detached: true,
@@ -2963,7 +2963,7 @@ async function startTunnel(cloudflaredBin, localPort) {
   child.unref();
 
   const urlRegex = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
-  const deadline = Date.now() + 40000;
+  const deadline = Date.now() + timeoutMs;
   let tunnelUrl = '';
   let urlSeenAt = 0;
 
@@ -3006,8 +3006,23 @@ async function startTunnel(cloudflaredBin, localPort) {
   }
 
   killPid(child.pid);
+  await sleepMs(250);
   const tail = readLogTail(TUNNEL_LOG_FILE);
   throw new Error(`Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log${tail ? '\n' + tail : ''}`);
+}
+
+async function startTunnel(cloudflaredBin, localPort) {
+  try {
+    return await startTunnelAttempt(cloudflaredBin, localPort, [], 30000);
+  } catch (firstErr) {
+    console.log('[fik] Tunnel timed out or failed on default protocol; retrying with --protocol http2...');
+    try {
+      return await startTunnelAttempt(cloudflaredBin, localPort, ['--protocol', 'http2'], 45000);
+    } catch (secondErr) {
+      const firstLine = firstErr && firstErr.message ? String(firstErr.message).split('\n')[0] : String(firstErr);
+      throw new Error(`${secondErr.message}\n(First attempt: ${firstLine})`);
+    }
+  }
 }
 
 async function hasCommand(cmd) {

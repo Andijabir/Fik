@@ -2812,14 +2812,18 @@ func readLogTail(p string, lines int) string {
 	return strings.Join(parts, "\n")
 }
 
-func startTunnel(cfBin string, port int) (string, int, error) {
+func startTunnelAttempt(cfBin string, port int, extraArgs []string, timeout time.Duration) (string, int, error) {
 	// Redirect stdout/stderr to a regular file (never a pipe) so cloudflared cannot
 	// hit SIGPIPE/EPIPE and exit after "start fik" returns to the shell prompt.
 	logFile, err := os.OpenFile(tunnelLogFilePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", 0, err
 	}
-	cmd := exec.Command(cfBin, "tunnel", "--no-autoupdate", "--url", fmt.Sprintf("http://127.0.0.1:%d", port))
+	args := make([]string, 0, len(extraArgs)+4)
+	args = append(args, "tunnel", "--no-autoupdate")
+	args = append(args, extraArgs...)
+	args = append(args, "--url", fmt.Sprintf("http://127.0.0.1:%d", port))
+	cmd := exec.Command(cfBin, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -2829,7 +2833,7 @@ func startTunnel(cfBin string, port int) (string, int, error) {
 	}
 	_ = logFile.Close()
 
-	deadline := time.Now().Add(40 * time.Second)
+	deadline := time.Now().Add(timeout)
 	tunnelURL := ""
 	var urlSeenAt time.Time
 	registeredRe := regexp.MustCompile(`(?i)Registered tunnel connection`)
@@ -2861,8 +2865,23 @@ func startTunnel(cfBin string, port int) (string, int, error) {
 	}
 
 	killPID(cmd.Process.Pid)
+	time.Sleep(250 * time.Millisecond)
 	tail := readLogTail(tunnelLogFilePath, 8)
 	return "", 0, fmt.Errorf("timed out waiting for Cloudflare tunnel URL; check ~/.fik/tunnel.log\n%s", tail)
+}
+
+func startTunnel(cfBin string, port int) (string, int, error) {
+	url, pid, err := startTunnelAttempt(cfBin, port, nil, 30*time.Second)
+	if err == nil {
+		return url, pid, nil
+	}
+	fmt.Println("[fik] Tunnel timed out or failed on default protocol; retrying with --protocol http2...")
+	url, pid, err2 := startTunnelAttempt(cfBin, port, []string{"--protocol", "http2"}, 45*time.Second)
+	if err2 == nil {
+		return url, pid, nil
+	}
+	firstLine := strings.SplitN(err.Error(), "\n", 2)[0]
+	return "", 0, fmt.Errorf("%s\n(First attempt: %s)", err2.Error(), firstLine)
 }
 
 type probeResult struct {

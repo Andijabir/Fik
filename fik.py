@@ -2857,13 +2857,13 @@ def read_log_tail(file_path: Path, lines: int = 8) -> str:
         return ""
 
 
-def start_tunnel(cloudflared_bin: str, local_port: int) -> tuple[str, int]:
+def _start_tunnel_attempt(cloudflared_bin: str, local_port: int, extra_args: list[str], timeout_sec: float) -> tuple[str, int]:
     # Redirect stdout/stderr to a regular file (never a pipe) so cloudflared cannot
     # hit SIGPIPE/EPIPE and exit after "start fik" returns to the shell prompt.
     with open(TUNNEL_LOG_FILE, "w", encoding="utf-8") as log_file:
         os.chmod(TUNNEL_LOG_FILE, 0o600)
         proc = subprocess.Popen(
-            [cloudflared_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{local_port}"],
+            [cloudflared_bin, "tunnel", "--no-autoupdate", *extra_args, "--url", f"http://127.0.0.1:{local_port}"],
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -2871,7 +2871,7 @@ def start_tunnel(cloudflared_bin: str, local_port: int) -> tuple[str, int]:
         )
 
     pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
-    deadline = time.time() + 40.0
+    deadline = time.time() + timeout_sec
     tunnel_url = ""
     url_seen_at = 0.0
 
@@ -2906,11 +2906,24 @@ def start_tunnel(cloudflared_bin: str, local_port: int) -> tuple[str, int]:
         time.sleep(0.15)
 
     kill_pid(proc.pid)
+    time.sleep(0.25)
     tail = read_log_tail(TUNNEL_LOG_FILE)
     raise RuntimeError(
         "Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log"
         + (f"\n{tail}" if tail else "")
     )
+
+
+def start_tunnel(cloudflared_bin: str, local_port: int) -> tuple[str, int]:
+    try:
+        return _start_tunnel_attempt(cloudflared_bin, local_port, [], 30.0)
+    except RuntimeError as first_err:
+        print("[fik] Tunnel timed out or failed on default protocol; retrying with --protocol http2...")
+        try:
+            return _start_tunnel_attempt(cloudflared_bin, local_port, ["--protocol", "http2"], 45.0)
+        except RuntimeError as second_err:
+            first_line = str(first_err).splitlines()[0] if str(first_err) else str(first_err)
+            raise RuntimeError(f"{second_err}\n(First attempt: {first_line})") from second_err
 
 
 def probe_url_status(url: str, timeout_sec: int = 6, bearer_token: str = "") -> dict[str, Any]:

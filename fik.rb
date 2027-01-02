@@ -981,15 +981,15 @@ rescue StandardError
   ''
 end
 
-def start_tunnel(cf_bin, local_port)
+def start_tunnel_attempt(cf_bin, local_port, extra_args, timeout_sec)
   # Redirect stdout/stderr to a regular file (never a pipe) so cloudflared cannot
   # hit SIGPIPE/EPIPE and exit after "start fik" returns to the shell prompt.
   File.open(TUNNEL_LOG_FILE, 'w') { |f| f.chmod(0o600) }
-  pid = spawn(cf_bin, 'tunnel', '--no-autoupdate', '--url', "http://127.0.0.1:#{local_port}",
+  pid = spawn(cf_bin, 'tunnel', '--no-autoupdate', *extra_args, '--url', "http://127.0.0.1:#{local_port}",
               in: '/dev/null', out: [TUNNEL_LOG_FILE, 'a'], err: %i[child out], pgroup: true)
   Process.detach(pid)
 
-  deadline = Time.now + 40
+  deadline = Time.now + timeout_sec
   tunnel_url = nil
   url_seen_at = nil
 
@@ -1019,8 +1019,21 @@ def start_tunnel(cf_bin, local_port)
   end
 
   kill_pid(pid)
+  sleep 0.25
   tail = read_log_tail(TUNNEL_LOG_FILE)
   raise "Timed out waiting for Cloudflare tunnel URL. Check ~/.fik/tunnel.log#{tail.empty? ? '' : "\n#{tail}"}"
+end
+
+def start_tunnel(cf_bin, local_port)
+  start_tunnel_attempt(cf_bin, local_port, [], 30)
+rescue RuntimeError => e
+  puts '[fik] Tunnel timed out or failed on default protocol; retrying with --protocol http2...'
+  begin
+    start_tunnel_attempt(cf_bin, local_port, ['--protocol', 'http2'], 45)
+  rescue RuntimeError => e2
+    first_line = e.message.to_s.lines.first.to_s.strip
+    raise "#{e2.message}\n(First attempt: #{first_line})"
+  end
 end
 
 def probe_url_status(url, timeout_sec = 6, bearer_token = '')
